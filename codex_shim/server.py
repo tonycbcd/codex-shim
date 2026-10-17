@@ -2267,12 +2267,17 @@ class ShimServer:
                 if payload.get("type") == "response.completed":
                     response_obj = payload.get("response")
                     if isinstance(response_obj, dict):
+                        patched_response = dict(response_obj)
                         normalized_usage = normalize_responses_usage(response_obj.get("usage"))
                         if normalized_usage is not None:
-                            payload = dict(payload)
-                            patched_response = dict(response_obj)
                             patched_response["usage"] = normalized_usage
-                            payload["response"] = patched_response
+                        # Codex CLI 0.130 treats response.completed as in-flight
+                        # when error / incomplete_details are absent.  Ensure
+                        # they are always present in the forwarded payload.
+                        patched_response.setdefault("error", None)
+                        patched_response.setdefault("incomplete_details", None)
+                        payload = dict(payload)
+                        payload["response"] = patched_response
                 payload = _ensure_source_tag_on_response_completed(payload, _source_tag)
                 if not _source_injected and payload.get("type") == "response.output_text.delta":
                     _source_injected = True
@@ -8170,14 +8175,20 @@ class ResponsesStreamState:
             "object": "response",
             "created_at": int(time.time()),
             "status": status,
+            "error": None,
+            "incomplete_details": None,
             "model": self.model,
             "output": output,
         }
         if self.usage is not None:
-            payload["usage"] = self.usage
+            payload["usage"] = normalize_responses_usage(self.usage) or self.usage
         elif final:
-            payload["usage"] = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+            payload["usage"] = normalize_responses_usage(
+                {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+            )
         return payload
+
+    # NOTE: keep the method above this comment; _response() patch ends here.
 
 
 _THINKING_MAGIC = "anthropic-thinking-v1:"

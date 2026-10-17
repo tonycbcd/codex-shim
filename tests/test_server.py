@@ -3435,3 +3435,56 @@ def test_chatgpt_terminal_guard_preserves_completed_function_call():
         and "提前结束" in item.get("content", [{}])[0].get("text", "")
         for item in output
     )
+
+
+# ---------------------------------------------------------------------------
+# Regression: ResponsesStreamState._response() must include error / incomplete_details
+# so Codex CLI 0.130 doesn't treat a completed stream as still-in-flight and reconnect.
+# ---------------------------------------------------------------------------
+
+def test_responses_stream_state_completed_has_required_fields():
+    """response.completed payload must have error, incomplete_details, and normalised usage."""
+    import asyncio as _asyncio
+
+    class FakeResponse:
+        def __init__(self):
+            self.writes: list[bytes] = []
+        async def write(self, data: bytes) -> None:
+            self.writes.append(data)
+
+    async def _run():
+        fake = FakeResponse()
+        state = ResponsesStreamState("gpt-5.6-sol")
+        await state.start(fake)
+        await state.write_chat_delta(
+            fake,
+            {"choices": [{"delta": {"content": "hello"}, "finish_reason": None}], "usage": None},
+        )
+        await state.finish(fake)
+        return fake
+
+    fake = _asyncio.run(_run())
+
+    completed_payload = None
+    for raw in fake.writes:
+        try:
+            line = raw.decode()
+            if not line.startswith("data:"):
+                continue
+            ev = json.loads(line[5:].strip())
+            if ev.get("type") == "response.completed":
+                completed_payload = ev
+        except Exception:
+            pass
+
+    assert completed_payload is not None, "response.completed was never emitted"
+    resp = completed_payload["response"]
+    assert "error" in resp, "response.completed.response is missing 'error'"
+    assert resp["error"] is None
+    assert "incomplete_details" in resp, "response.completed.response is missing 'incomplete_details'"
+    assert resp["incomplete_details"] is None
+    assert resp["status"] == "completed"
+    usage = resp.get("usage")
+    assert usage is not None, "response.completed.response is missing 'usage'"
+    assert "output_tokens_details" in usage, "usage is missing output_tokens_details"
+    assert usage["output_tokens_details"]["reasoning_tokens"] == 0
