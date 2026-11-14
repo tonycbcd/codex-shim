@@ -618,6 +618,7 @@ class ShimServer:
        self.picker_token = secrets.token_urlsafe(32)
        self._session: ClientSession | None = None
        self._deepseek_lock = asyncio.Lock()
+       self._chatgpt_auth_lock = asyncio.Lock()
        self._deepseek_users = 0
        self._deepseek_process: asyncio.subprocess.Process | None = None
        self._deepseek_log_handle: Any | None = None
@@ -633,6 +634,7 @@ class ShimServer:
         self,
         request: web.Request,
         explicit_platform: str | None,
+        body: "dict[str, Any] | None" = None,
     ) -> str | None:
         """Keep an explicit platform choice stable for the Codex session.
 
@@ -640,8 +642,13 @@ class ShimServer:
         while the compacted input no longer contains the original
         ``[chatgpt]`` prefix. Remembering the explicit choice by session keeps
         the compact request and all following turns on the same platform.
+
+        When the HTTP ``session_id`` header is absent (observed after auto-
+        compact), falls back to ``x-codex-turn-metadata`` JSON
+        ``session_id``/``thread_id`` and then to ``prompt_cache_key`` in the
+        request body.
         """
-        session_id = str(request.headers.get("session_id") or "").strip()
+        session_id = self._extract_session_id(request, body)
         if explicit_platform:
             if session_id:
                 if (
@@ -661,6 +668,54 @@ class ShimServer:
                 flush=True,
             )
         return platform
+
+    @staticmethod
+    def _extract_session_id(
+        request: web.Request,
+        body: dict[str, Any] | None,
+    ) -> str:
+        """Return the best available non-empty session identity string.
+
+        Priority (highest first):
+        1. Direct ``session_id`` HTTP header.
+        2. ``session_id`` inside the ``x-codex-turn-metadata`` JSON header.
+        3. ``thread_id`` inside the ``x-codex-turn-metadata`` JSON header.
+        4. ``prompt_cache_key`` string field in the request body.
+
+        All sources are limited to 256 characters.  Exceptions / malformed
+        JSON are silently ignored and cause fallthrough to the next source.
+        """
+        _MAX_LEN = 256
+
+        # 1. Direct header (existing behaviour – highest priority).
+        sid = str(request.headers.get("session_id") or "").strip()[:_MAX_LEN]
+        if sid:
+            return sid
+
+        # 2 & 3. x-codex-turn-metadata JSON header.
+        meta_raw = request.headers.get("x-codex-turn-metadata") or ""
+        if meta_raw:
+            try:
+                meta = json.loads(meta_raw)
+            except (json.JSONDecodeError, TypeError):
+                meta = None
+            if isinstance(meta, dict):
+                for key in ("session_id", "thread_id"):
+                    val = meta.get(key)
+                    if isinstance(val, str):
+                        val = val.strip()[:_MAX_LEN]
+                        if val:
+                            return val
+
+        # 4. prompt_cache_key in the request body.
+        if isinstance(body, dict):
+            pck = body.get("prompt_cache_key")
+            if isinstance(pck, str):
+                pck = pck.strip()[:_MAX_LEN]
+                if pck:
+                    return pck
+
+        return ""
 
     @staticmethod
     def _normalize_explicit_platform_model(
@@ -683,6 +738,129 @@ class ShimServer:
             model_id, _ = BEDROCK_OPUS_PLATFORMS[platform]
             normalized["model"] = model_id
         return normalized
+
+    @staticmethod
+    def _jwt_expiry(token: Any) -> int | None:
+        if not isinstance(token, str) or token.count(".") < 2:
+            return None
+        import base64
+
+        try:
+            segment = token.split(".", 2)[1]
+            segment += "=" * (-len(segment) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(segment.encode("ascii")))
+            expiry = payload.get("exp")
+            return int(expiry) if isinstance(expiry, (int, float)) else None
+        except Exception:
+            return None
+
+    async def _chatgpt_auth_tokens(
+        self,
+        session: ClientSession,
+        *,
+        force_refresh: bool = False,
+        rejected_access_token: str | None = None,
+    ) -> tuple[str, str]:
+        """Load Codex OAuth credentials and refresh them before/after expiry."""
+        auth_path = DEFAULT_CODEX_AUTH.expanduser()
+        async with self._chatgpt_auth_lock:
+            try:
+                auth = json.loads(auth_path.read_text())
+            except FileNotFoundError:
+                raise web.HTTPUnauthorized(text="~/.codex/auth.json not found")
+            tokens = auth.get("tokens") or {}
+            access_token = tokens.get("access_token")
+            account_id = str(tokens.get("account_id") or "")
+            expiry = self._jwt_expiry(access_token)
+            token_changed = bool(
+                rejected_access_token
+                and isinstance(access_token, str)
+                and access_token != rejected_access_token
+            )
+            if (
+                isinstance(access_token, str)
+                and access_token
+                and (
+                    token_changed
+                    or (
+                        not force_refresh
+                        and (expiry is None or expiry > int(time.time()) + 300)
+                    )
+                )
+            ):
+                return access_token, account_id
+
+            refresh_token = tokens.get("refresh_token")
+            if not isinstance(refresh_token, str) or not refresh_token:
+                raise web.HTTPUnauthorized(
+                    text="ChatGPT login expired and auth.json has no refresh_token; run `codex login`"
+                )
+
+            refresh_response = await session.post(
+                "https://auth.openai.com/oauth/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+                },
+                headers={"Accept": "application/json"},
+            )
+            refresh_text = await refresh_response.text()
+            if refresh_response.status >= 400:
+                print(
+                    f"[shim] ChatGPT OAuth refresh failed status={refresh_response.status}: "
+                    f"{refresh_text[:200]}",
+                    flush=True,
+                )
+                raise web.HTTPUnauthorized(
+                    text="ChatGPT login expired and automatic refresh failed; run `codex login`"
+                )
+            try:
+                refreshed = json.loads(refresh_text)
+            except json.JSONDecodeError as exc:
+                raise web.HTTPUnauthorized(
+                    text="ChatGPT automatic refresh returned invalid JSON; run `codex login`"
+                ) from exc
+            new_access_token = refreshed.get("access_token")
+            if not isinstance(new_access_token, str) or not new_access_token:
+                raise web.HTTPUnauthorized(
+                    text="ChatGPT automatic refresh returned no access token; run `codex login`"
+                )
+
+            # Another Codex process may have refreshed the shared file while the
+            # network request was in flight. Prefer its newer valid credentials.
+            try:
+                current_auth = json.loads(auth_path.read_text())
+            except (FileNotFoundError, json.JSONDecodeError):
+                current_auth = auth
+            current_tokens = current_auth.get("tokens") or {}
+            current_access = current_tokens.get("access_token")
+            current_expiry = self._jwt_expiry(current_access)
+            if (
+                isinstance(current_access, str)
+                and current_access
+                and current_access != access_token
+                and (current_expiry is None or current_expiry > int(time.time()) + 300)
+            ):
+                return current_access, str(current_tokens.get("account_id") or account_id)
+
+            updated_auth = dict(auth)
+            updated_tokens = dict(tokens)
+            for key in ("access_token", "refresh_token", "id_token"):
+                value = refreshed.get(key)
+                if isinstance(value, str) and value:
+                    updated_tokens[key] = value
+            updated_auth["tokens"] = updated_tokens
+            updated_auth["last_refresh"] = time.strftime(
+                "%Y-%m-%dT%H:%M:%S.000000000Z", time.gmtime()
+            )
+            auth_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = auth_path.with_name(f".{auth_path.name}.{os.getpid()}.tmp")
+            temp_path.write_text(json.dumps(updated_auth, ensure_ascii=False, indent=2) + "\n")
+            os.chmod(temp_path, 0o600)
+            os.replace(temp_path, auth_path)
+            print("[shim] ChatGPT OAuth token refreshed automatically", flush=True)
+            return new_access_token, account_id
 
     @staticmethod
     def _float_setting(*values: Any) -> float | None:
@@ -1405,8 +1583,8 @@ class ShimServer:
         header_platform = _prime_loopback_platform(request)
         # first_platform is an explicit per-request routing decision and must
         # override prefixes retained in older conversation history.
-        explicit_platform = requested_platform or header_platform or prefix_platform or None
-        platform = self._resolve_session_platform(request, explicit_platform)
+        explicit_platform = requested_platform or prefix_platform or header_platform or None
+        platform = self._resolve_session_platform(request, explicit_platform, body)
         body = self._normalize_explicit_platform_model(body, explicit_platform)
         if platform:
             print(f"[shim] Platform prefix detected: [{platform}]", flush=True)
@@ -1460,7 +1638,7 @@ class ShimServer:
                 return await self._grok_passthrough(request, body)
             elif platform == "grok-4.6":
                 return await self._xai_passthrough(request, body)
-            elif platform == "chatgpt" or str(platform).startswith("chatgpt-"):
+            elif platform == "chatgpt" or str(platform).startswith(("chatgpt-", "gpt-")):
                 if chatgpt_passthrough_available():
                     model = _chatgpt_platform_upstream_model(platform) or CHATGPT_MODEL_SLUG
                     body = dict(body)
@@ -1563,16 +1741,16 @@ class ShimServer:
         body, prefix_platform = _check_and_strip_platform_prefix(body)
         requested_platform = str(body.pop("first_platform", "") or "").strip().lower()
         header_platform = _prime_loopback_platform(request)
-        explicit_platform = requested_platform or header_platform or prefix_platform or None
-        platform = self._resolve_session_platform(request, explicit_platform)
+        explicit_platform = requested_platform or prefix_platform or header_platform or None
+        platform = self._resolve_session_platform(request, explicit_platform, body)
         body = self._normalize_explicit_platform_model(body, explicit_platform)
-        if (platform == "chatgpt" or str(platform).startswith("chatgpt-")) and chatgpt_passthrough_available():
+        if (platform == "chatgpt" or str(platform).startswith(("chatgpt-", "gpt-"))) and chatgpt_passthrough_available():
             model = _chatgpt_platform_upstream_model(platform) or CHATGPT_MODEL_SLUG
             body = dict(body)
             body["model"] = model
             upstream = chatgpt_upstream_model(model)
             return await self._chatgpt_compact_passthrough(request, body, upstream_model=upstream)
-        if platform == "chatgpt" or str(platform).startswith("chatgpt-"):
+        if platform == "chatgpt" or str(platform).startswith(("chatgpt-", "gpt-")):
             raise web.HTTPServiceUnavailable(
                 text=f"ChatGPT passthrough unavailable; explicit [{platform}] compact requests will not be rerouted"
             )
@@ -1906,16 +2084,8 @@ class ShimServer:
         Lets the picker expose OpenAI GPT models (ChatGPT subscription) as
         first-class models alongside configured BYOK entries.
         """
-        auth_path = DEFAULT_CODEX_AUTH.expanduser()
-        try:
-            auth = json.loads(auth_path.read_text())
-        except FileNotFoundError:
-            raise web.HTTPUnauthorized(text="~/.codex/auth.json not found")
-        tokens = auth.get("tokens") or {}
-        access_token = tokens.get("access_token")
-        account_id = tokens.get("account_id") or ""
-        if not access_token:
-            raise web.HTTPUnauthorized(text="auth.json has no access_token")
+        session = await self._get_session()
+        access_token, account_id = await self._chatgpt_auth_tokens(session)
         forwarded = _sanitize_chatgpt_passthrough_body(body)
         requested_model = str(forwarded.get("model") or CHATGPT_MODEL_SLUG)
         original_client_model = (
@@ -1952,23 +2122,52 @@ class ShimServer:
         STREAM_EVENT_TIMEOUT = int(
             os.environ.get("CODEX_SHIM_STREAM_EVENT_TIMEOUT", "300")
         )
-        session = await self._get_session()
         response = _sse_response()
         await response.prepare(request)
         await _safe_write(response, b": codex-shim connected\n\n")
 
         async def fail_explicit_model(message: str) -> web.StreamResponse:
-            payload = json.dumps(
-                {
-                    "type": "error",
-                    "error": {
-                        "message": message,
-                        "type": "explicit_model_failed",
-                    },
-                }
-            )
-            await _safe_write(response, f"data: {payload}\n\n".encode("utf-8"))
-            await response.write_eof()
+            # This is a deterministic provider/model failure, not a broken SSE
+            # transport. Finish the Responses stream normally so Hermes does not
+            # replay a very large request three times.
+            visible_message = f"[{original_client_model}] 请求未执行：{message}"
+            completed = {
+                "type": "response.completed",
+                "response": {
+                    "id": f"resp_error_{uuid.uuid4().hex[:24]}",
+                    "object": "response",
+                    "created_at": int(time.time()),
+                    "completed_at": int(time.time()),
+                    "status": "completed",
+                    "model": response_model_override or original_client_model,
+                    "error": None,
+                    "incomplete_details": None,
+                    "output": [
+                        {
+                            "id": f"msg_error_{uuid.uuid4().hex[:24]}",
+                            "type": "message",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": visible_message,
+                                    "annotations": [],
+                                }
+                            ],
+                        }
+                    ],
+                    "usage": normalize_responses_usage(
+                        {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+                    ),
+                },
+            }
+            await _write_sse(response, completed)
+            await _safe_write(response, b"data: [DONE]\n\n")
+            try:
+                await response.write_eof()
+            except Exception:
+                pass
             return response
 
         # Honor an explicitly selected ChatGPT model first. The configured
@@ -1984,6 +2183,7 @@ class ShimServer:
 
         timed_out = False
         model_idx = 0
+        auth_refresh_attempted = False
         try_model = models_to_try[0]  # Initialize for type checker
         while model_idx < len(models_to_try):
             try_model = models_to_try[model_idx]
@@ -2017,6 +2217,25 @@ class ShimServer:
                     break
                 t1 = time.time()
                 print(f"[shim] POST /codex/responses status={upstream.status} elapsed={t1-t0:.2f}s attempt={attempt+1} model={try_model}", flush=True)
+                if upstream.status == 401 and not auth_refresh_attempted:
+                    auth_refresh_attempted = True
+                    rejected_token = access_token
+                    await upstream.text()
+                    try:
+                        access_token, account_id = await self._chatgpt_auth_tokens(
+                            session,
+                            force_refresh=True,
+                            rejected_access_token=rejected_token,
+                        )
+                    except web.HTTPUnauthorized as exc:
+                        print(f"[shim] ChatGPT auth refresh unavailable: {exc.text}", flush=True)
+                        model_failed = True
+                        break
+                    headers["Authorization"] = f"Bearer {access_token}"
+                    headers["chatgpt-account-id"] = account_id
+                    print("[shim] Retrying ChatGPT request after OAuth refresh", flush=True)
+                    t0 = time.time()
+                    continue
                 if upstream.status in (429, 503, 529):
                     body_text = await upstream.text()
                     # usage_limit_reached is a hard limit for this model
@@ -2045,7 +2264,7 @@ class ShimServer:
                     print(f"[shim] Error: {err_text[:150]}", flush=True)
                     print(f"{'='*60}\n", flush=True)
                     # Check for "at capacity" error and add limited fallback models (up to gpt-5.3-codex)
-                    if "at capacity" in err_text.lower() and not capacity_fallbacks_added:
+                    if "at capacity" in err_text.lower() and not capacity_fallbacks_added and upstream_model is None:
                         capacity_fallbacks_added = True
                         for fb_model in ("gpt-5.5", "gpt-5.4", "gpt-5.3-codex"):
                             if fb_model not in models_to_try:
@@ -2171,7 +2390,7 @@ class ShimServer:
                 print(f"[shim] Trigger: {error_line[:200]}", flush=True)
                 print(f"{'='*60}\n", flush=True)
                 # Check for "at capacity" and add fallback models
-                if "at capacity" in error_line.lower() and not capacity_fallbacks_added:
+                if "at capacity" in error_line.lower() and not capacity_fallbacks_added and upstream_model is None:
                     capacity_fallbacks_added = True
                     for fb_model in ("gpt-5.5", "gpt-5.4", "gpt-5.3-codex"):
                         if fb_model not in models_to_try:
@@ -2349,7 +2568,7 @@ class ShimServer:
                 print(f"{'='*60}\n", flush=True)
 
                 # Check for "at capacity" and try fallback models
-                if "at capacity" in first_chunk_text.lower() and not capacity_fallbacks_added:
+                if "at capacity" in first_chunk_text.lower() and not capacity_fallbacks_added and upstream_model is None:
                     capacity_fallbacks_added = True
                     for fb_model in ("gpt-5.5", "gpt-5.4", "gpt-5.3-codex"):
                         if fb_model not in models_to_try:
@@ -4803,16 +5022,8 @@ class ShimServer:
         body: dict[str, Any],
         upstream_model: str | None = None,
     ) -> web.StreamResponse:
-        auth_path = DEFAULT_CODEX_AUTH.expanduser()
-        try:
-            auth = json.loads(auth_path.read_text())
-        except FileNotFoundError:
-            raise web.HTTPUnauthorized(text="~/.codex/auth.json not found")
-        tokens = auth.get("tokens") or {}
-        access_token = tokens.get("access_token")
-        account_id = tokens.get("account_id") or ""
-        if not access_token:
-            raise web.HTTPUnauthorized(text="auth.json has no access_token")
+        session = await self._get_session()
+        access_token, account_id = await self._chatgpt_auth_tokens(session)
         forwarded = _sanitize_chatgpt_passthrough_body(body)
         requested_model = str(forwarded.get("model") or CHATGPT_MODEL_SLUG)
         original_model = (
@@ -4838,7 +5049,6 @@ class ShimServer:
         url = "https://chatgpt.com/backend-api/codex/responses/compact"
         import asyncio as _asyncio
         from aiohttp import ClientConnectorError, ServerDisconnectedError, ClientOSError
-        session = await self._get_session()
 
         # Honor an explicitly selected ChatGPT model first. The configured
         # default remains a capacity fallback for compatible requests.
@@ -4851,6 +5061,7 @@ class ShimServer:
         capacity_fallbacks_added = False
 
         model_idx = 0
+        auth_refresh_attempted = False
         while model_idx < len(models_to_try):
             try_model = models_to_try[model_idx]
             forwarded["model"] = try_model
@@ -4872,6 +5083,25 @@ class ShimServer:
                     break
                 t1 = time.time()
                 print(f"[shim] POST /codex/responses/compact status={upstream.status} elapsed={t1-t0:.2f}s attempt={attempt+1} model={try_model}", flush=True)
+                if upstream.status == 401 and not auth_refresh_attempted:
+                    auth_refresh_attempted = True
+                    rejected_token = access_token
+                    await upstream.text()
+                    try:
+                        access_token, account_id = await self._chatgpt_auth_tokens(
+                            session,
+                            force_refresh=True,
+                            rejected_access_token=rejected_token,
+                        )
+                    except web.HTTPUnauthorized as exc:
+                        print(f"[shim] compact auth refresh unavailable: {exc.text}", flush=True)
+                        model_failed = True
+                        break
+                    headers["Authorization"] = f"Bearer {access_token}"
+                    headers["chatgpt-account-id"] = account_id
+                    print("[shim] Retrying compact request after OAuth refresh", flush=True)
+                    t0 = time.time()
+                    continue
                 if upstream.status in (429, 503, 529):
                     body_text = await upstream.text()
                     if "usage_limit_reached" in body_text:
@@ -4891,7 +5121,7 @@ class ShimServer:
                 if upstream.status >= 400:
                     err_text = await upstream.text()
                     # Check for "at capacity" error and add limited fallback models (up to gpt-5.3-codex)
-                    if "at capacity" in err_text.lower() and not capacity_fallbacks_added:
+                    if "at capacity" in err_text.lower() and not capacity_fallbacks_added and upstream_model is None:
                         capacity_fallbacks_added = True
                         for fb_model in ("gpt-5.5", "gpt-5.4", "gpt-5.3-codex"):
                             if fb_model not in models_to_try:
@@ -5848,8 +6078,8 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
     """
     import re
     prefix_pattern = re.compile(
-        r'^[ \t]*\[(deepseek-pro|deepseek|chatgpt-6|chatgpt-5\.6|chatgpt-5\.5|chatgpt-5\.4|chatgpt|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi|grok-4\.6|grok-build|grok)\][ \t]*',
-        re.IGNORECASE | re.MULTILINE,
+        r'\A[ \t]*\[(gpt-[a-z0-9][a-z0-9._-]*|deepseek-pro|deepseek|chatgpt-6|chatgpt-5\.6|chatgpt-5\.5|chatgpt-5\.4|chatgpt|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi|grok-4\.6|grok-build|grok)\][ \t]*',
+        re.IGNORECASE,
     )
 
     def normalize_platform(value: str) -> str:
@@ -5864,11 +6094,21 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
         return platform
 
     def strip_all_leading_prefixes(text: str) -> tuple[str, str | None]:
-        matches = list(prefix_pattern.finditer(text))
-        if not matches:
+        # prefix_pattern uses \A so it only matches at the true start of the
+        # string.  Looping with .match() consumes stacked leading prefixes
+        # (e.g. "[deepseek][chatgpt-5.6]") while ignoring any [platform]
+        # tokens that appear inside body text, quoted lines, or code blocks.
+        last_platform = None
+        remaining = text
+        while True:
+            m = prefix_pattern.match(remaining)
+            if not m:
+                break
+            last_platform = normalize_platform(m.group(1))
+            remaining = remaining[m.end():]
+        if last_platform is None:
             return text.lstrip(), None
-        platform = normalize_platform(matches[-1].group(1))
-        return prefix_pattern.sub("", text).lstrip(), platform
+        return remaining, last_platform
 
     input_data = body.get("input")
     if not input_data:
@@ -5937,7 +6177,7 @@ def _strip_leading_source_tags(text: str) -> str:
     if not isinstance(text, str) or not text:
         return text
     prefix_pattern = re.compile(
-        r'^\s*\[(deepseek-pro|deepseek|chatgpt(?:-[^\]]+)?|chatgpt [^\]]+|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claude [^\]]+|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi)\]\s*',
+        r'^\s*\[(gpt-[a-z0-9][a-z0-9._-]*|deepseek-pro|deepseek|chatgpt(?:-[^\]]+)?|chatgpt [^\]]+|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claude [^\]]+|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi)\]\s*',
         re.IGNORECASE,
     )
     current = text
@@ -5950,6 +6190,8 @@ def _strip_leading_source_tags(text: str) -> str:
 
 def _chatgpt_platform_upstream_model(platform: str | None) -> str | None:
     normalized = str(platform or "").strip().lower()
+    if re.fullmatch(r"gpt-[a-z0-9][a-z0-9._-]*", normalized):
+        return normalized
     if normalized == "chatgpt":
         return CHATGPT_MODEL_SLUG
     if normalized == "chatgpt-5.4":
@@ -7095,6 +7337,14 @@ def _sanitize_chatgpt_passthrough_value(value: Any) -> Any:
             if _is_message and not _item_id.startswith("msg_"):
                 suffix = _item_id[3:] if _item_id.startswith("fc_") else _item_id
                 value["id"] = "msg_" + suffix
+            elif _item_type == "custom_tool_call":
+                if not _item_id.startswith("ctc_"):
+                    suffix = _item_id[3:] if _item_id.startswith("fc_") else _item_id
+                    value["id"] = suffix if suffix.startswith("ctc_") else "ctc_" + suffix
+            elif _item_type == "custom_tool_call_output":
+                if not _item_id.startswith("ctco_"):
+                    suffix = _item_id[3:] if _item_id.startswith("fc_") else _item_id
+                    value["id"] = suffix if suffix.startswith("ctco_") else "ctco_" + suffix
             elif not _is_message and _item_id.startswith("tooluse_"):
                 value["id"] = "fc_" + _item_id
             elif not _is_message and _item_id.startswith("msg_"):

@@ -145,6 +145,8 @@ def chatgpt_passthrough_display_names(cache_path: Path | None = None) -> dict[st
 
 
 def is_chatgpt_passthrough_slug(slug: str, cache_path: Path | None = None) -> bool:
+    if re.fullmatch(r"gpt-[a-z0-9][a-z0-9._-]*", slug):
+        return True
     if slug.startswith("openai-gpt-"):
         return True
     return slug in chatgpt_passthrough_slugs(cache_path)
@@ -158,6 +160,8 @@ def resolve_chatgpt_passthrough_slug(slug: str, cache_path: Path | None = None) 
     compatibility fallback, but never collapse a known alias to the default
     model because that silently routes requests to the wrong model.
     """
+    if re.fullmatch(r"gpt-[a-z0-9][a-z0-9._-]*", slug):
+        return slug
     available = chatgpt_passthrough_slugs(cache_path)
     if slug in available:
         return slug

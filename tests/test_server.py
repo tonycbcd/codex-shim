@@ -127,6 +127,32 @@ def test_sanitize_chatgpt_passthrough_body_repairs_item_id_prefixes():
     assert sanitized["input"][2]["id"] == "msg_keep"
 
 
+def test_sanitize_chatgpt_passthrough_body_repairs_custom_tool_call_id_prefix():
+    body = {
+        "input": [
+            {
+                "id": "ctc_original",
+                "type": "custom_tool_call",
+                "call_id": "call_apply_patch_1",
+                "name": "apply_patch",
+                "input": "*** Begin Patch",
+            },
+            {
+                "id": "ctco_original",
+                "type": "custom_tool_call_output",
+                "call_id": "call_apply_patch_1",
+                "output": "Success",
+            },
+        ]
+    }
+
+    sanitized = _sanitize_chatgpt_passthrough_body(body)
+
+    assert sanitized["input"][0]["id"] == "ctc_original"
+    assert sanitized["input"][0]["call_id"] == "call_apply_patch_1"
+    assert sanitized["input"][1]["id"] == "ctco_original"
+
+
 def test_configured_claude_gateway_model_prefers_env(monkeypatch):
     monkeypatch.setenv("CLAUDE_GATEWAY_MODEL", "claude-opus-4.5")
     assert _configured_claude_gateway_model() == "claude-opus-4.5"
@@ -722,8 +748,48 @@ def test_batched_wechat_messages_use_the_last_explicit_prefix():
 
     stripped, platform = _check_and_strip_platform_prefix(body)
 
-    assert platform == "chatgpt-5.6"
-    assert stripped["input"][0]["content"] == "看上去还不错\n\nHi, what's your name ?"
+    # Only the leading prefix at string start is consumed; "[chatgpt-5.6]"
+    # on a non-first line is body text, not a routing prefix.
+    assert platform == "deepseek"
+    assert "[chatgpt-5.6] Hi, what's your name ?" in stripped["input"][0]["content"]
+    assert "看上去还不错" in stripped["input"][0]["content"]
+
+
+def test_code_block_platform_tag_does_not_override_earlier_prefix():
+    """[claude] inside a code block must not be treated as a routing prefix.
+
+    Reproduces the production compact bug: item170 starts with [chatgpt-5.6],
+    item171 contains a code block with [claude] at an inner offset.
+    Result must be chatgpt-5.6; code block text must be preserved intact.
+    """
+    body = {
+        "input": [
+            {
+                "role": "user",
+                "content": "[chatgpt-5.6] fix the bug in my repo",
+            },
+            {"role": "assistant", "content": "Sure, let me check."},
+            {
+                "role": "user",
+                "content": (
+                    "AGENTS.md instructions:\n\n"
+                    "```\n"
+                    "[claude] 执行确定的具体产物工作\n"
+                    "```\n\n"
+                    "Please continue."
+                ),
+            },
+        ]
+    }
+
+    stripped, platform = _check_and_strip_platform_prefix(body)
+
+    assert platform == "chatgpt-5.6", f"Expected chatgpt-5.6, got {platform!r}"
+    code_block_item = stripped["input"][2]["content"]
+    assert "[claude] 执行确定的具体产物工作" in code_block_item, (
+        "code block text was incorrectly stripped"
+    )
+    assert stripped["input"][0]["content"] == "fix the bug in my repo"
 
 
 def test_new_prefix_updates_remembered_session_platform():
@@ -1688,6 +1754,273 @@ async def test_chatgpt_platform_survives_context_compaction(
     await shim_client.close()
 
 
+
+@pytest.mark.asyncio
+async def test_chatgpt_session_survives_compaction_via_codex_turn_metadata(
+    monkeypatch,
+    tmp_path,
+    auth_present,
+):
+    """Platform remembered via x-codex-turn-metadata when session_id header is absent."""
+    routed = []
+
+    async def chatgpt(self, request, body, response_model_override=None, upstream_model=None):
+        routed.append("responses")
+        return web.json_response({"platform": "chatgpt"})
+
+    async def compact(self, request, body, upstream_model=None):
+        routed.append("compact")
+        return web.json_response(
+            {
+                "id": "resp_compact",
+                "status": "completed",
+                "model": "gpt-5.4",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Compacted."}],
+                    }
+                ],
+            }
+        )
+
+    async def claude(*args, **kwargs):
+        pytest.fail("remembered ChatGPT session must not fall back to Claude")
+
+    monkeypatch.setattr(ShimServer, "_chatgpt_passthrough", chatgpt)
+    monkeypatch.setattr(ShimServer, "_chatgpt_compact_passthrough", compact)
+    monkeypatch.setattr(ShimServer, "_claude_gateway_fallback", claude)
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"customModels": []}))
+    shim_client = TestClient(TestServer(ShimServer(settings).app()))
+    await shim_client.start_server()
+
+    # Simulate Codex sending x-codex-turn-metadata instead of bare session_id.
+    thread_id = "thread-meta-abc123"
+    meta_header = json.dumps({"session_id": thread_id, "thread_id": thread_id})
+
+    # First request: has [chatgpt-5.6] prefix, no direct session_id header.
+    first = await shim_client.post(
+        "/v1/responses",
+        headers={"x-codex-turn-metadata": meta_header},
+        json={"model": "us-anthropic-claude-opus-5", "input": "[chatgpt-5.6] fix the bug"},
+    )
+    assert first.status == 200, await first.text()
+
+    # Compact request: no prefix, no direct session_id header.
+    compacted = await shim_client.post(
+        "/v1/responses/compact",
+        headers={"x-codex-turn-metadata": meta_header},
+        json={
+            "model": "us-anthropic-claude-opus-5",
+            "input": [{"role": "user", "content": "fix the bug"}],
+        },
+    )
+    assert compacted.status == 200, await compacted.text()
+
+    # Continued turn: no prefix, no direct session_id header.
+    continued = await shim_client.post(
+        "/v1/responses",
+        headers={"x-codex-turn-metadata": meta_header},
+        json={
+            "model": "us-anthropic-claude-opus-5",
+            "input": [
+                {"role": "assistant", "content": "Compacted."},
+                {"role": "user", "content": "continue"},
+            ],
+        },
+    )
+    assert continued.status == 200, await continued.text()
+    assert routed == ["responses", "compact", "responses"], routed
+    await shim_client.close()
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_session_survives_compaction_via_prompt_cache_key(
+    monkeypatch,
+    tmp_path,
+    auth_present,
+):
+    """Platform remembered via prompt_cache_key body field when headers carry no session."""
+    routed = []
+
+    async def chatgpt(self, request, body, response_model_override=None, upstream_model=None):
+        routed.append("responses")
+        return web.json_response({"platform": "chatgpt"})
+
+    async def compact(self, request, body, upstream_model=None):
+        routed.append("compact")
+        return web.json_response(
+            {
+                "id": "resp_compact",
+                "status": "completed",
+                "model": "gpt-5.4",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Compacted."}],
+                    }
+                ],
+            }
+        )
+
+    async def claude(*args, **kwargs):
+        pytest.fail("remembered ChatGPT session must not fall back to Claude via pck")
+
+    monkeypatch.setattr(ShimServer, "_chatgpt_passthrough", chatgpt)
+    monkeypatch.setattr(ShimServer, "_chatgpt_compact_passthrough", compact)
+    monkeypatch.setattr(ShimServer, "_claude_gateway_fallback", claude)
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"customModels": []}))
+    shim_client = TestClient(TestServer(ShimServer(settings).app()))
+    await shim_client.start_server()
+
+    pck = "pck-stable-abc456"
+
+    # First request: [chatgpt-5.6] prefix, identity via prompt_cache_key body field.
+    first = await shim_client.post(
+        "/v1/responses",
+        json={
+            "model": "us-anthropic-claude-opus-5",
+            "prompt_cache_key": pck,
+            "input": "[chatgpt-5.6] fix the bug",
+        },
+    )
+    assert first.status == 200, await first.text()
+
+    # Compact: no prefix, same pck.
+    compacted = await shim_client.post(
+        "/v1/responses/compact",
+        json={
+            "model": "us-anthropic-claude-opus-5",
+            "prompt_cache_key": pck,
+            "input": [{"role": "user", "content": "fix the bug"}],
+        },
+    )
+    assert compacted.status == 200, await compacted.text()
+
+    # Continued: no prefix, same pck.
+    continued = await shim_client.post(
+        "/v1/responses",
+        json={
+            "model": "us-anthropic-claude-opus-5",
+            "prompt_cache_key": pck,
+            "input": [
+                {"role": "assistant", "content": "Compacted."},
+                {"role": "user", "content": "continue"},
+            ],
+        },
+    )
+    assert continued.status == 200, await continued.text()
+    assert routed == ["responses", "compact", "responses"], routed
+    await shim_client.close()
+
+
+def test_extract_session_id_prefers_header_over_metadata():
+    """Direct session_id header wins over x-codex-turn-metadata."""
+    shim = ShimServer()
+
+    class Req:
+        headers = {
+            "session_id": "direct-id",
+            "x-codex-turn-metadata": json.dumps({"session_id": "meta-id"}),
+        }
+
+    result = shim._extract_session_id(Req(), {})
+    assert result == "direct-id"
+
+
+def test_extract_session_id_falls_back_to_thread_id_in_metadata():
+    """Falls back to thread_id when session_id absent from x-codex-turn-metadata."""
+    shim = ShimServer()
+
+    class Req:
+        headers = {
+            "session_id": "",
+            "x-codex-turn-metadata": json.dumps({"thread_id": "thread-xyz"}),
+        }
+
+    result = shim._extract_session_id(Req(), {})
+    assert result == "thread-xyz"
+
+
+def test_extract_session_id_malformed_metadata_does_not_raise():
+    """Malformed x-codex-turn-metadata falls through to prompt_cache_key safely."""
+    shim = ShimServer()
+
+    class Req:
+        headers = {
+            "session_id": "",
+            "x-codex-turn-metadata": "not-valid-json{{{",
+        }
+
+    result = shim._extract_session_id(Req(), {"prompt_cache_key": "pck-fallback"})
+    assert result == "pck-fallback"
+
+
+def test_extract_session_id_non_string_metadata_fields_are_ignored():
+    """Non-string session_id/thread_id in metadata are silently ignored."""
+    shim = ShimServer()
+    import json as _json
+
+    class Req:
+        headers = {
+            "session_id": "",
+            # session_id is a dict, thread_id is an int — both non-string
+            "x-codex-turn-metadata": _json.dumps({
+                "session_id": {"nested": "value"},
+                "thread_id": 12345,
+            }),
+        }
+
+    result = shim._extract_session_id(Req(), {"prompt_cache_key": "pck-valid"})
+    # dict and int fields must be ignored; fallback to prompt_cache_key
+    assert result == "pck-valid"
+
+
+def test_extract_session_id_non_string_prompt_cache_key_is_ignored():
+    """Non-string prompt_cache_key is silently ignored, returning empty string."""
+    shim = ShimServer()
+
+    class Req:
+        headers = {"session_id": "", "x-codex-turn-metadata": ""}
+
+    # prompt_cache_key is a list — not a string
+    result = shim._extract_session_id(Req(), {"prompt_cache_key": ["not", "a", "string"]})
+    assert result == ""
+
+
+def test_extract_session_id_truncates_to_256_chars():
+    """session_id keys longer than 256 chars are truncated."""
+    shim = ShimServer()
+    long_id = "x" * 500
+
+    class Req:
+        headers = {"session_id": long_id}
+
+    result = shim._extract_session_id(Req(), {})
+    assert len(result) == 256
+
+
+def test_session_platform_new_explicit_prefix_overrides_remembered():
+    """A new explicit prefix on the same session replaces the stored platform."""
+    shim = ShimServer()
+
+    class Req:
+        headers = {"session_id": "sess-override"}
+
+    shim._resolve_session_platform(Req(), "chatgpt", {})
+    assert shim._session_platforms.get("sess-override") == "chatgpt"
+    # Send a new explicit prefix — must override.
+    shim._resolve_session_platform(Req(), "deepseek-pro", {})
+    assert shim._session_platforms.get("sess-override") == "deepseek-pro"
+    # No prefix — remembered value is returned.
+    result = shim._resolve_session_platform(Req(), None, {})
+    assert result == "deepseek-pro"
+
+
 def test_rewrite_response_model_only_rewrites_chatgpt_metadata():
     payload = {
         "model": "gpt-5.6-sol",
@@ -2235,6 +2568,7 @@ async def test_explicit_claude_platform_bypasses_stale_bedrock_model(monkeypatch
     try:
         resp = await client.post(
             "/v1/responses",
+            headers={"Authorization": "Bearer local-codex-shim-chatgpt"},
             json={
                 "model": "us-anthropic-claude-opus-5",
                 "stream": False,
@@ -3488,3 +3822,93 @@ def test_responses_stream_state_completed_has_required_fields():
     assert usage is not None, "response.completed.response is missing 'usage'"
     assert "output_tokens_details" in usage, "usage is missing output_tokens_details"
     assert usage["output_tokens_details"]["reasoning_tokens"] == 0
+
+
+def _test_jwt(exp: int) -> str:
+    import base64
+
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).decode().rstrip("=")
+    return f"header.{payload}.signature"
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_auth_tokens_uses_valid_cached_token(monkeypatch, tmp_path):
+    auth_path = tmp_path / "auth.json"
+    access_token = _test_jwt(4_102_444_800)
+    auth_path.write_text(
+        json.dumps(
+            {
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": access_token,
+                    "refresh_token": "refresh-old",
+                    "account_id": "acct-test",
+                },
+            }
+        )
+    )
+    monkeypatch.setattr(server_module, "DEFAULT_CODEX_AUTH", auth_path)
+
+    class NoPostSession:
+        async def post(self, *args, **kwargs):
+            raise AssertionError("valid token must not be refreshed")
+
+    shim = ShimServer()
+    token, account_id = await shim._chatgpt_auth_tokens(NoPostSession())
+
+    assert token == access_token
+    assert account_id == "acct-test"
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_auth_tokens_refreshes_expired_token_atomically(monkeypatch, tmp_path):
+    auth_path = tmp_path / "auth.json"
+    expired_token = _test_jwt(1)
+    refreshed_token = _test_jwt(4_102_444_800)
+    auth_path.write_text(
+        json.dumps(
+            {
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": expired_token,
+                    "refresh_token": "refresh-old",
+                    "account_id": "acct-test",
+                },
+            }
+        )
+    )
+    monkeypatch.setattr(server_module, "DEFAULT_CODEX_AUTH", auth_path)
+
+    class RefreshResponse:
+        status = 200
+
+        async def text(self):
+            return json.dumps(
+                {
+                    "access_token": refreshed_token,
+                    "refresh_token": "refresh-new",
+                    "id_token": "id-new",
+                }
+            )
+
+    class RefreshSession:
+        def __init__(self):
+            self.calls = []
+
+        async def post(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            return RefreshResponse()
+
+    session = RefreshSession()
+    shim = ShimServer()
+    token, account_id = await shim._chatgpt_auth_tokens(session)
+
+    assert token == refreshed_token
+    assert account_id == "acct-test"
+    assert session.calls[0][0] == "https://auth.openai.com/oauth/token"
+    assert session.calls[0][1]["data"]["grant_type"] == "refresh_token"
+    saved = json.loads(auth_path.read_text())
+    assert saved["tokens"]["access_token"] == refreshed_token
+    assert saved["tokens"]["refresh_token"] == "refresh-new"
+    assert saved["last_refresh"].endswith("Z")
+    assert auth_path.stat().st_mode & 0o777 == 0o600
