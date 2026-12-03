@@ -6183,6 +6183,12 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
         r'\A[ \t]*\[(gpt-[a-z0-9][a-z0-9._-]*|deepseek-pro|deepseek|chatgpt-6|chatgpt-5\.6|chatgpt-5\.5|chatgpt-5\.4|chatgpt|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi|grok-4\.6|grok-build|grok|gemini)\][ \t]*',
         re.IGNORECASE,
     )
+    # Codex's editor integration wraps the real prompt in an IDE context
+    # envelope. A route tag immediately after this exact marker is at the
+    # beginning of the user's actual request, despite not being at offset zero
+    # of the transport string. Do not search arbitrary inner lines: source
+    # snippets and code blocks may legitimately contain tags like "[claude]".
+    ide_request_marker = re.compile(r"(?m)^## My request:[ \t]*\r?\n")
 
     def normalize_platform(value: str) -> str:
         platform = value.lower()
@@ -6223,13 +6229,29 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
             return text.lstrip(), None
         return head + remaining, last_platform
 
+    def strip_request_prefixes(text: str) -> tuple[str, str | None]:
+        stripped, platform = strip_all_leading_prefixes(text)
+        if platform:
+            return stripped, platform
+
+        markers = list(ide_request_marker.finditer(text))
+        if not markers:
+            return text, None
+
+        # Use the final marker so quoted/pasted older IDE context cannot win.
+        request_start = markers[-1].end()
+        stripped_request, platform = strip_all_leading_prefixes(text[request_start:])
+        if not platform:
+            return text, None
+        return text[:request_start] + stripped_request, platform
+
     input_data = body.get("input")
     if not input_data:
         return body, None
 
     # Handle string input
     if isinstance(input_data, str):
-        stripped, platform = strip_all_leading_prefixes(input_data)
+        stripped, platform = strip_request_prefixes(input_data)
         if platform:
             new_body = dict(body)
             new_body["input"] = stripped
@@ -6249,7 +6271,7 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
             content = item.get("content")
             # Handle string content
             if isinstance(content, str):
-                stripped, platform = strip_all_leading_prefixes(content)
+                stripped, platform = strip_request_prefixes(content)
                 if platform:
                     new_body = dict(body)
                     new_input = list(input_data)
@@ -6267,7 +6289,7 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
                     text = part.get("text") or part.get("input_text")
                     if not text:
                         continue
-                    stripped, platform = strip_all_leading_prefixes(str(text))
+                    stripped, platform = strip_request_prefixes(str(text))
                     if platform:
                         new_body = dict(body)
                         new_input = list(input_data)

@@ -46,6 +46,51 @@ async def test_endpoint_routes_exact_model(monkeypatch, tmp_path, endpoint, mode
     assert captured['body']['input'] == 'hello'
 
 
+async def test_endpoint_routes_ide_wrapped_chatgpt_56_over_claude_model(
+    monkeypatch, tmp_path
+):
+    captured = {}
+
+    async def passthrough(self, request, body, **kwargs):
+        captured.update(kwargs)
+        captured["body"] = body
+        return web.json_response({"ok": True})
+
+    monkeypatch.setattr(srv, "chatgpt_passthrough_available", lambda: True)
+    monkeypatch.setattr(srv.ShimServer, "_chatgpt_passthrough", passthrough)
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"customModels": []}))
+    ide_prompt = (
+        "# Context from my IDE setup:\n\n"
+        "## Active file: search-service/server/modules/search_settings.go\n\n"
+        "## My request:\n"
+        "[chatgpt-5.6] 继续研发"
+    )
+    request_input = [
+        {
+            "role": "user",
+            "content": [{"type": "input_text", "text": ide_prompt}],
+        }
+    ]
+
+    async with TestClient(TestServer(srv.ShimServer(settings).app())) as client:
+        response = await client.post(
+            "/v1/responses",
+            json={
+                "model": "us-anthropic-claude-opus-5",
+                "input": request_input,
+                "stream": True,
+            },
+        )
+        assert response.status == 200, await response.text()
+
+    assert captured["upstream_model"] == "gpt-5.6-sol"
+    assert captured["body"]["model"] == "gpt-5.6-sol"
+    routed_text = captured["body"]["input"][0]["content"][0]["text"]
+    assert "## My request:\n继续研发" in routed_text
+    assert "[chatgpt-5.6]" not in routed_text
+
+
 @pytest.mark.parametrize('status,error', [(400, 'unknown model'), (429, 'at capacity')])
 async def test_explicit_model_error_never_switches(monkeypatch, tmp_path, status, error):
     auth = tmp_path / "auth.json"
