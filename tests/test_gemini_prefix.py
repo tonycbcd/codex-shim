@@ -1,0 +1,383 @@
+"""Tests for [gemini] platform prefix routing in codex-shim."""
+from __future__ import annotations
+
+import json
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from codex_shim import server as srv
+from codex_shim.settings import ShimModel
+
+
+# ---------------------------------------------------------------------------
+# 1. prefix strip – string input
+# ---------------------------------------------------------------------------
+
+def test_gemini_strip_string_input():
+    body, platform = srv._check_and_strip_platform_prefix({"input": "[gemini] hello world"})
+    assert platform == "gemini"
+    assert body["input"] == "hello world"
+
+
+def test_gemini_strip_case_insensitive():
+    body, platform = srv._check_and_strip_platform_prefix({"input": "[Gemini] hello"})
+    assert platform == "gemini"
+    assert body["input"] == "hello"
+
+
+# ---------------------------------------------------------------------------
+# 2. prefix strip – structured message content
+# ---------------------------------------------------------------------------
+
+def test_gemini_strip_structured_message():
+    input_data = [
+        {"role": "user", "content": [{"type": "input_text", "text": "[gemini] do something"}]}
+    ]
+    body, platform = srv._check_and_strip_platform_prefix({"input": input_data})
+    assert platform == "gemini"
+    stripped_text = body["input"][0]["content"][0]["text"]
+    assert stripped_text == "do something"
+
+
+def test_non_gemini_prefix_unaffected():
+    body, platform = srv._check_and_strip_platform_prefix({"input": "[claude] hello"})
+    assert platform == "claude"
+
+
+def test_no_gemini_prefix_returns_none():
+    body, platform = srv._check_and_strip_platform_prefix({"input": "just a plain message"})
+    assert platform is None
+    assert body["input"] == "just a plain message"
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+FAKE_CHAT_RESPONSE = {
+    "id": "chatcmpl-fake",
+    "object": "chat.completion",
+    "created": 1700000000,
+    "model": "gemini-4-hydrogen",
+    "choices": [
+        {
+            "index": 0,
+            "message": {"role": "assistant", "content": "pong"},
+            "finish_reason": "stop",
+        }
+    ],
+    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+}
+
+FAKE_CHAT_SSE = (
+    b"data: " + json.dumps({
+        "id": "chatcmpl-s1",
+        "object": "chat.completion.chunk",
+        "created": 1700000000,
+        "model": "gemini-4-hydrogen",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+    }).encode() + b"\n\n"
+    + b"data: " + json.dumps({
+        "id": "chatcmpl-s1",
+        "object": "chat.completion.chunk",
+        "created": 1700000000,
+        "model": "gemini-4-hydrogen",
+        "choices": [{"index": 0, "delta": {"content": "pong"}, "finish_reason": None}],
+    }).encode() + b"\n\n"
+    + b"data: " + json.dumps({
+        "id": "chatcmpl-s1",
+        "object": "chat.completion.chunk",
+        "created": 1700000000,
+        "model": "gemini-4-hydrogen",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }).encode() + b"\n\n"
+    + b"data: [DONE]\n\n"
+)
+
+
+async def _make_fake_upstream(captured: dict):
+    """Build a local aiohttp app simulating an OpenAI-compatible /chat/completions upstream."""
+
+    async def handle_chat(req: web.Request) -> web.Response:
+        captured["path"] = req.path
+        captured["auth"] = req.headers.get("Authorization", "")
+        body = await req.json()
+        captured["model"] = body.get("model")
+        captured["messages"] = body.get("messages", [])
+        captured["stream"] = body.get("stream", False)
+
+        if body.get("stream"):
+            resp = web.StreamResponse(status=200, headers={
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache",
+            })
+            await resp.prepare(req)
+            await resp.write(FAKE_CHAT_SSE)
+            await resp.write_eof()
+            return resp
+        return web.Response(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(FAKE_CHAT_RESPONSE).encode(),
+        )
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", handle_chat)
+    return app
+
+
+# ---------------------------------------------------------------------------
+# 3. /v1/responses returns 503 when no API key
+# ---------------------------------------------------------------------------
+
+@pytest.fixture()
+def _no_gemini_key(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("GOOGLE_API_KEY", "")
+
+
+async def test_responses_no_key_returns_503(monkeypatch, tmp_path, _no_gemini_key):
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"customModels": []}))
+    async with TestClient(TestServer(srv.ShimServer(settings).app())) as client:
+        resp = await client.post(
+            "/v1/responses",
+            json={"model": "gemini", "input": "[gemini] hello", "stream": False},
+        )
+        assert resp.status == 503
+        text = await resp.text()
+        assert "GEMINI_API_KEY" in text or "GOOGLE_API_KEY" in text
+
+
+# ---------------------------------------------------------------------------
+# 4. /v1/responses with real local upstream (FAIL 3 fix)
+# ---------------------------------------------------------------------------
+
+async def test_responses_routes_to_gemini_upstream(monkeypatch, tmp_path):
+    """
+    Starts a local aiohttp server that speaks OpenAI Chat Completions.
+    Points GEMINI_BASE_URL at it.  Verifies that _post_openai_chat actually
+    hits /chat/completions with the correct Authorization header, model, and
+    stripped prefix, then returns a Responses-formatted payload.
+    """
+    captured: dict = {}
+    upstream_app = await _make_fake_upstream(captured)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-abc")
+    monkeypatch.setenv("GEMINI_MODEL", "")
+
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"customModels": []}))
+
+    async with TestServer(upstream_app) as upstream_server:
+        base_url = f"http://127.0.0.1:{upstream_server.port}"
+        monkeypatch.setenv("GEMINI_BASE_URL", base_url)
+
+        async with TestClient(TestServer(srv.ShimServer(settings).app())) as client:
+            resp = await client.post(
+                "/v1/responses",
+                json={"model": "gemini", "input": "[gemini] ping", "stream": False},
+            )
+            assert resp.status == 200, await resp.text()
+            payload = await resp.json()
+
+    # --- upstream assertions ---
+    assert captured.get("path") == "/v1/chat/completions"
+    assert captured.get("auth") == "Bearer test-key-abc"
+    assert captured.get("model") == srv.GEMINI_DEFAULT_MODEL
+
+    # prefix must be stripped from forwarded messages
+    for msg in captured.get("messages", []):
+        if msg.get("role") == "user":
+            assert "[gemini]" not in str(msg.get("content", "")).lower(), \
+                f"prefix not stripped in message: {msg}"
+
+    # --- Responses-API shape assertions ---
+    assert payload.get("object") == "response" or "output" in payload, \
+        f"unexpected payload shape: {list(payload.keys())}"
+    output = payload.get("output", [])
+    texts = []
+    for item in output:
+        if item.get("type") == "message":
+            for block in item.get("content", []):
+                if block.get("type") == "output_text":
+                    texts.append(block.get("text", ""))
+    assert any("pong" in t for t in texts), f"expected 'pong' in output texts: {texts}"
+
+
+async def test_responses_env_model_override(monkeypatch, tmp_path):
+    """GEMINI_MODEL env var overrides the default model forwarded to upstream."""
+    captured: dict = {}
+    upstream_app = await _make_fake_upstream(captured)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "key-xyz")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-custom-model")
+
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"customModels": []}))
+
+    async with TestServer(upstream_app) as upstream_server:
+        base_url = f"http://127.0.0.1:{upstream_server.port}"
+        monkeypatch.setenv("GEMINI_BASE_URL", base_url)
+
+        async with TestClient(TestServer(srv.ShimServer(settings).app())) as client:
+            resp = await client.post(
+                "/v1/responses",
+                json={"model": "gemini", "input": "[gemini] hi", "stream": False},
+            )
+            assert resp.status == 200
+
+    assert captured.get("model") == "gemini-custom-model"
+
+
+# ---------------------------------------------------------------------------
+# 5. streaming – real SSE through _post_openai_chat (FAIL 4 fix)
+# ---------------------------------------------------------------------------
+
+async def test_responses_stream_sse_events(monkeypatch, tmp_path):
+    """
+    Upstream returns an OpenAI Chat Completions SSE stream.
+    Client must receive response.created, at least one response.output_text.delta
+    containing 'pong', and response.completed.
+    """
+    captured: dict = {}
+    upstream_app = await _make_fake_upstream(captured)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-stream")
+    monkeypatch.setenv("GEMINI_MODEL", "")
+
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"customModels": []}))
+
+    async with TestServer(upstream_app) as upstream_server:
+        base_url = f"http://127.0.0.1:{upstream_server.port}"
+        monkeypatch.setenv("GEMINI_BASE_URL", base_url)
+
+        async with TestClient(TestServer(srv.ShimServer(settings).app())) as client:
+            resp = await client.post(
+                "/v1/responses",
+                json={"model": "gemini", "input": "[gemini] stream test", "stream": True},
+            )
+            assert resp.status == 200
+            raw = await resp.read()
+
+    # Parse SSE events
+    events = []
+    for line in raw.decode().splitlines():
+        line = line.strip()
+        if line.startswith("data:") and line[5:].strip() not in ("[DONE]", ""):
+            try:
+                events.append(json.loads(line[5:].strip()))
+            except json.JSONDecodeError:
+                pass
+
+    event_types = [e.get("type") for e in events]
+
+    assert "response.created" in event_types, \
+        f"missing response.created; got: {event_types}"
+    assert "response.completed" in event_types, \
+        f"missing response.completed; got: {event_types}"
+
+    # At least one delta must contain 'pong'
+    delta_texts = [
+        e.get("delta", "")
+        for e in events
+        if e.get("type") == "response.output_text.delta"
+    ]
+    assert any("pong" in str(t) for t in delta_texts), \
+        f"expected 'pong' in output_text.delta events; deltas: {delta_texts}"
+
+    assert captured.get("stream") is True
+
+
+# ---------------------------------------------------------------------------
+# 6. /v1/responses/compact – gemini 503 when no key
+# ---------------------------------------------------------------------------
+
+async def test_compact_no_key_returns_503(monkeypatch, tmp_path, _no_gemini_key):
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"customModels": []}))
+    async with TestClient(TestServer(srv.ShimServer(settings).app())) as client:
+        resp = await client.post(
+            "/v1/responses/compact",
+            json={"model": "gemini", "input": "[gemini] compact", "stream": False},
+        )
+        assert resp.status == 503
+
+
+async def test_compact_success(monkeypatch, tmp_path):
+    """
+    /v1/responses/compact with [gemini]: upstream must receive stream=False and
+    compaction instructions; response must be compact-shaped with status=completed
+    and output text containing 'pong'.
+    """
+    captured: dict = {}
+    upstream_app = await _make_fake_upstream(captured)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "compact-key")
+    monkeypatch.setenv("GEMINI_MODEL", "")
+
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"customModels": []}))
+
+    async with TestServer(upstream_app) as upstream_server:
+        base_url = f"http://127.0.0.1:{upstream_server.port}"
+        monkeypatch.setenv("GEMINI_BASE_URL", base_url)
+
+        async with TestClient(TestServer(srv.ShimServer(settings).app())) as client:
+            resp = await client.post(
+                "/v1/responses/compact",
+                json={"model": "gemini", "input": "[gemini] summarise this", "stream": False},
+            )
+            assert resp.status == 200, await resp.text()
+            payload = await resp.json()
+
+    # upstream must have received stream=False
+    assert captured.get("stream") is False, f"expected stream=False, got {captured.get('stream')}"
+
+    # compact response shape: object=response, status=completed, model slug=gemini
+    assert payload.get("object") == "response" or "output" in payload,         f"unexpected shape: {list(payload.keys())}"
+    assert payload.get("status") == "completed", f"expected status=completed: {payload}"
+
+    # output text must contain 'pong' (from FAKE_CHAT_RESPONSE)
+    output = payload.get("output", [])
+    texts = []
+    for item in output:
+        if item.get("type") == "message":
+            for block in item.get("content", []):
+                if block.get("type") == "output_text":
+                    texts.append(block.get("text", ""))
+    assert any("pong" in t for t in texts), f"expected 'pong' in output texts: {texts}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Non-[gemini] prefix is unaffected
+# ---------------------------------------------------------------------------
+
+async def test_non_gemini_prefix_not_routed_to_gemini(monkeypatch, tmp_path):
+    """[claude] prefix must NOT reach _gemini_passthrough."""
+    gemini_called = []
+
+    async def fake_gemini(self_inner, request, body):
+        gemini_called.append(True)
+        return web.json_response({"error": "should not be called"})
+
+    monkeypatch.setattr(srv.ShimServer, "_gemini_passthrough", fake_gemini)
+
+    async def fake_claude(self_inner, request, body, **kwargs):
+        return web.json_response({"ok": True})
+
+    monkeypatch.setattr(srv.ShimServer, "_claude_gateway_fallback", fake_claude)
+
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"customModels": []}))
+    async with TestClient(TestServer(srv.ShimServer(settings).app())) as client:
+        resp = await client.post(
+            "/v1/responses",
+            json={"model": "claude", "input": "[claude] hello", "stream": False},
+        )
+
+    assert not gemini_called, "_gemini_passthrough must not be called for [claude]"

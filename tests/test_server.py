@@ -803,6 +803,30 @@ def test_new_prefix_updates_remembered_session_platform():
     assert shim._resolve_session_platform(Request(), None) == "deepseek-pro"
 
 
+def test_current_gpt_model_overrides_remembered_session_platform():
+    shim = ShimServer()
+
+    class Request:
+        headers = {"session_id": "session-current-model"}
+
+    assert shim._resolve_session_platform(Request(), "chatgpt-5.6", {}) == "chatgpt-5.6"
+    assert (
+        shim._resolve_session_platform(
+            Request(), None, {"model": "gpt-5.6-luna"}
+        )
+        == "gpt-5.6-luna"
+    )
+    assert shim._session_platforms["session-current-model"] == "gpt-5.6-luna"
+
+    # An explicit prefix remains higher priority than the request model.
+    assert (
+        shim._resolve_session_platform(
+            Request(), "deepseek-pro", {"model": "gpt-5.6-luna"}
+        )
+        == "deepseek-pro"
+    )
+
+
 def test_deepseek_context_keeps_current_task_and_compacts_optional_tools():
     body = {
         "input": [
