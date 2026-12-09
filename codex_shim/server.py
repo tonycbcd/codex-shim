@@ -2168,43 +2168,28 @@ class ShimServer:
         await response.prepare(request)
         await _safe_write(response, b": codex-shim connected\n\n")
 
-        async def fail_explicit_model(message: str) -> web.StreamResponse:
-            # This is a deterministic provider/model failure, not a broken SSE
-            # transport. Finish the Responses stream normally so Hermes does not
-            # replay a very large request three times.
-            visible_message = f"[{original_client_model}] 请求未执行：{message}"
-            completed = {
-                "type": "response.completed",
+        async def fail_explicit_model(_message: str) -> web.StreamResponse:
+            failed = {
+                "type": "response.failed",
                 "response": {
                     "id": f"resp_error_{uuid.uuid4().hex[:24]}",
                     "object": "response",
                     "created_at": int(time.time()),
                     "completed_at": int(time.time()),
-                    "status": "completed",
+                    "status": "failed",
                     "model": response_model_override or original_client_model,
-                    "error": None,
+                    "error": {
+                        "code": "explicit_model_failed",
+                        "message": "Explicit ChatGPT model failed; provider fallback is disabled",
+                    },
                     "incomplete_details": None,
-                    "output": [
-                        {
-                            "id": f"msg_error_{uuid.uuid4().hex[:24]}",
-                            "type": "message",
-                            "status": "completed",
-                            "role": "assistant",
-                            "content": [
-                                {
-                                    "type": "output_text",
-                                    "text": visible_message,
-                                    "annotations": [],
-                                }
-                            ],
-                        }
-                    ],
+                    "output": [],
                     "usage": normalize_responses_usage(
                         {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
                     ),
                 },
             }
-            await _write_sse(response, completed)
+            await _write_sse(response, failed)
             await _safe_write(response, b"data: [DONE]\n\n")
             try:
                 await response.write_eof()
@@ -2336,8 +2321,14 @@ class ShimServer:
             if model_idx < len(models_to_try):
                 print(f"[shim] Trying next model: {models_to_try[model_idx]}", flush=True)
                 continue
-            # All ChatGPT models exhausted, fallback to OpenAI API
-            print(f"[shim] All ChatGPT models exhausted, trying Claude gateway", flush=True)
+            if upstream_model is not None:
+                print(
+                    f"[shim] Explicit ChatGPT model {original_client_model} failed; "
+                    "provider fallback is disabled",
+                    flush=True,
+                )
+            else:
+                print("[shim] All ChatGPT models exhausted, trying Claude gateway", flush=True)
             timed_out = True
 
         if timed_out:
