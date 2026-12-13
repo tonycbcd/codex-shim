@@ -119,6 +119,27 @@ def _get_xai_api_key() -> str:
         return XAI_API_KEY_FILE.read_text().strip()
     except Exception:
         return ""
+# Gemini official API configuration (OpenAI-compatible endpoint)
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+GEMINI_DEFAULT_MODEL = "gemini-4-hydrogen"
+
+def _get_gemini_api_key() -> str:
+    """Read Gemini API key from GEMINI_API_KEY or GOOGLE_API_KEY environment variables."""
+    for env_var in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        val = os.environ.get(env_var, "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _gemini_model() -> str:
+    """Return configured Gemini model, defaulting to GEMINI_DEFAULT_MODEL."""
+    return os.environ.get("GEMINI_MODEL", "").strip() or GEMINI_DEFAULT_MODEL
+
+
+def _gemini_base_url() -> str:
+    """Return Gemini base URL, allowing override via GEMINI_BASE_URL env var."""
+    return os.environ.get("GEMINI_BASE_URL", "").strip() or GEMINI_API_BASE
 BEDROCK_OPUS_5   = "us.anthropic.claude-opus-5"
 BEDROCK_OPUS_4_8 = "us.anthropic.claude-opus-4-8"
 BEDROCK_OPUS_4_7 = "us.anthropic.claude-opus-4-7"
@@ -1652,6 +1673,8 @@ class ShimServer:
                     raise web.HTTPServiceUnavailable(
                         text=f"ChatGPT passthrough unavailable; explicit [{platform}] requests will not be rerouted"
                     )
+            elif platform == "gemini":
+                return await self._gemini_passthrough(request, body)
             elif platform in {"claud", "claude", "kiro", *CLAUDE_PREFIX_MODELS}:
                 pass
             else:
@@ -1783,6 +1806,13 @@ class ShimServer:
                     text=f"No Bedrock model configured for [{platform}]; add it to models.json with provider=bedrock"
                 )
         model = str(body.get("model") or "")
+        if platform == "gemini":
+            route = self._gemini_route()
+            compact_body = _compact_request_body(body, route.model)
+            forwarded = responses_to_chat(compact_body, route.model)
+            forwarded["stream"] = False
+            response = await self._post_openai_chat(request, route, forwarded, as_responses=True)
+            return await _as_compact_response(response, route.slug)
         if platform in {"claud", "claude", "kiro"}:
             print("[shim] Compact request using default Claude gateway", flush=True)
             compact_body = _compact_request_body(body, _configured_claude_gateway_model())
@@ -3284,6 +3314,35 @@ class ShimServer:
         finally:
             await session.close()
 
+
+    def _gemini_route(self) -> ShimModel:
+        """Build a temporary ShimModel for Gemini. Raises 503 if no API key."""
+        api_key = _get_gemini_api_key()
+        if not api_key:
+            raise web.HTTPServiceUnavailable(
+                text=(
+                    "Gemini API key not configured. "
+                    "Set the GEMINI_API_KEY or GOOGLE_API_KEY environment variable."
+                )
+            )
+        return ShimModel(
+            slug="gemini",
+            model=_gemini_model(),
+            display_name=f"Gemini ({_gemini_model()})",
+            provider="generic-chat-completion-api",
+            base_url=_gemini_base_url(),
+            api_key=api_key,
+        )
+
+    async def _gemini_passthrough(
+        self,
+        request: web.Request,
+        body: dict[str, Any],
+    ) -> web.StreamResponse:
+        """Forward a Responses API request to Google Gemini via its OpenAI-compatible endpoint."""
+        route = self._gemini_route()
+        forwarded = responses_to_chat(body, route.model)
+        return await self._post_openai_chat(request, route, forwarded, as_responses=True)
 
     # ── Kimi official API passthrough (kimi-k2.7) ───────────────────────────────
 
@@ -6074,11 +6133,12 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
     - "claude-4.5" for [claude-4.5]
     - "kimi-k2.7" for [kimi-k2.7] or [kimi-2.7]
     - "kimi-k3" for [kimi-k3] or [kimi-3]
+    - "gemini" for [gemini]
     - None if no prefix found
     """
     import re
     prefix_pattern = re.compile(
-        r'\A[ \t]*\[(gpt-[a-z0-9][a-z0-9._-]*|deepseek-pro|deepseek|chatgpt-6|chatgpt-5\.6|chatgpt-5\.5|chatgpt-5\.4|chatgpt|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi|grok-4\.6|grok-build|grok)\][ \t]*',
+        r'\A[ \t]*\[(gpt-[a-z0-9][a-z0-9._-]*|deepseek-pro|deepseek|chatgpt-6|chatgpt-5\.6|chatgpt-5\.5|chatgpt-5\.4|chatgpt|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi|grok-4\.6|grok-build|grok|gemini)\][ \t]*',
         re.IGNORECASE,
     )
 
