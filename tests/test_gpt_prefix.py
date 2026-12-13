@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import pytest
@@ -46,12 +47,78 @@ async def test_endpoint_routes_exact_model(monkeypatch, tmp_path, endpoint, mode
     assert captured['body']['input'] == 'hello'
 
 
-@pytest.mark.parametrize('status,error', [(400, 'unknown model'), (429, 'at capacity')])
+async def test_endpoint_routes_ide_wrapped_chatgpt_56_over_claude_model(
+    monkeypatch, tmp_path
+):
+    captured = {}
+
+    async def passthrough(self, request, body, **kwargs):
+        captured.update(kwargs)
+        captured["body"] = body
+        return web.json_response({"ok": True})
+
+    monkeypatch.setattr(srv, "chatgpt_passthrough_available", lambda: True)
+    monkeypatch.setattr(srv.ShimServer, "_chatgpt_passthrough", passthrough)
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"customModels": []}))
+    ide_prompt = (
+        "# Context from my IDE setup:\n\n"
+        "## Active file: search-service/server/modules/search_settings.go\n\n"
+        "## My request:\n"
+        "[chatgpt-5.6] 继续研发"
+    )
+    request_input = [
+        {
+            "role": "user",
+            "content": [{"type": "input_text", "text": ide_prompt}],
+        }
+    ]
+
+    async with TestClient(TestServer(srv.ShimServer(settings).app())) as client:
+        response = await client.post(
+            "/v1/responses",
+            json={
+                "model": "us-anthropic-claude-opus-5",
+                "input": request_input,
+                "stream": True,
+            },
+        )
+        assert response.status == 200, await response.text()
+
+    assert captured["upstream_model"] == "gpt-5.6-sol"
+    assert captured["body"]["model"] == "gpt-5.6-sol"
+    routed_text = captured["body"]["input"][0]["content"][0]["text"]
+    assert "## My request:\n继续研发" in routed_text
+    assert "[chatgpt-5.6]" not in routed_text
+
+
+def _sse_json_events(text):
+    events = []
+    for line in text.splitlines():
+        if not line.startswith("data:"):
+            continue
+        payload = line.removeprefix("data:").strip()
+        if payload != "[DONE]":
+            events.append(json.loads(payload))
+    return events
+
+
+@pytest.mark.parametrize(
+    "status,error",
+    [
+        (403, "<html><body>SECRET-UPSTREAM-DENIAL</body></html>"),
+        (400, "unknown model"),
+        (429, "at capacity"),
+    ],
+)
 async def test_explicit_model_error_never_switches(monkeypatch, tmp_path, status, error):
     auth = tmp_path / "auth.json"
     auth.write_text(json.dumps({"tokens": {"access_token": "stub", "account_id": "acct"}}))
     monkeypatch.setattr("codex_shim.settings.DEFAULT_CODEX_AUTH", auth)
     monkeypatch.setattr(srv, "DEFAULT_CODEX_AUTH", auth)
+    async def no_sleep(_delay):
+        return None
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
     calls = []
     class FailedResponse:
         def __init__(self):
@@ -67,10 +134,87 @@ async def test_explicit_model_error_never_switches(monkeypatch, tmp_path, status
     async def session(self):
         return Session()
     monkeypatch.setattr(srv.ShimServer, '_get_session', session)
+    async def no_claude(*args, **kwargs):
+        pytest.fail("explicit model failure must not call Claude fallback")
+    async def no_openai(*args, **kwargs):
+        pytest.fail("explicit model failure must not call OpenAI fallback")
+    monkeypatch.setattr(srv.ShimServer, "_claude_gateway_fallback", no_claude)
+    monkeypatch.setattr(srv.ShimServer, "_openai_api_fallback", no_openai)
     settings = tmp_path / 'settings.json'
     settings.write_text(json.dumps({'customModels': []}))
     async with TestClient(TestServer(srv.ShimServer(settings).app())) as client:
         response = await client.post('/v1/responses', json={'model': 'gpt-5.6-sol', 'input': '[gpt-6.1-terra] hello', 'stream': True})
         text = await response.text()
-        assert 'provider fallback is disabled' in text
+        events = _sse_json_events(text)
+        failed = [event for event in events if event["type"] == "response.failed"]
+        assert len(failed) == 1
+        assert not any(event["type"] == "response.completed" for event in events)
+        assert failed[0]["response"]["status"] == "failed"
+        assert failed[0]["response"]["error"] == {
+            "code": "explicit_model_failed",
+            "message": "Explicit ChatGPT model failed; provider fallback is disabled",
+        }
+        assert failed[0]["response"]["output"] == []
+        assert error not in text
+        assert "SECRET-UPSTREAM-DENIAL" not in text
     assert calls and set(calls) == {'gpt-6.1-terra'}
+
+
+async def test_explicit_model_early_stream_error_uses_failed_terminal(monkeypatch, tmp_path):
+    auth = tmp_path / "auth.json"
+    auth.write_text(json.dumps({"tokens": {"access_token": "stub", "account_id": "acct"}}))
+    monkeypatch.setattr("codex_shim.settings.DEFAULT_CODEX_AUTH", auth)
+    monkeypatch.setattr(srv, "DEFAULT_CODEX_AUTH", auth)
+    calls = []
+
+    class ErrorContent:
+        async def iter_chunked(self, _size):
+            yield b'data: {"type":"error","error":{"message":"server_error SECRET-STREAM"}}\n\n'
+
+    class StreamErrorResponse:
+        status = 200
+        content = ErrorContent()
+
+        def release(self):
+            pass
+
+    class Session:
+        async def post(self, *args, **kwargs):
+            calls.append(kwargs["json"]["model"])
+            return StreamErrorResponse()
+
+    async def session(self):
+        return Session()
+
+    async def no_claude(*args, **kwargs):
+        pytest.fail("explicit model stream failure must not call Claude fallback")
+
+    async def no_openai(*args, **kwargs):
+        pytest.fail("explicit model stream failure must not call OpenAI fallback")
+
+    monkeypatch.setattr(srv.ShimServer, "_get_session", session)
+    monkeypatch.setattr(srv.ShimServer, "_claude_gateway_fallback", no_claude)
+    monkeypatch.setattr(srv.ShimServer, "_openai_api_fallback", no_openai)
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"customModels": []}))
+
+    async with TestClient(TestServer(srv.ShimServer(settings).app())) as client:
+        response = await client.post(
+            "/v1/responses",
+            json={
+                "model": "gpt-5.6-sol",
+                "input": "[gpt-6.1-terra] hello",
+                "stream": True,
+            },
+        )
+        text = await response.text()
+
+    events = _sse_json_events(text)
+    failed = [event for event in events if event["type"] == "response.failed"]
+    assert len(failed) == 1
+    assert not any(event["type"] == "response.completed" for event in events)
+    assert failed[0]["response"]["status"] == "failed"
+    assert failed[0]["response"]["error"]["code"] == "explicit_model_failed"
+    assert failed[0]["response"]["output"] == []
+    assert "SECRET-STREAM" not in text
+    assert calls == ["gpt-6.1-terra"]

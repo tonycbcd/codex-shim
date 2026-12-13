@@ -755,6 +755,51 @@ def test_batched_wechat_messages_use_the_last_explicit_prefix():
     assert "看上去还不错" in stripped["input"][0]["content"]
 
 
+@pytest.mark.parametrize("content_as_parts", [False, True])
+def test_platform_prefix_after_codex_ide_request_marker(content_as_parts):
+    text = (
+        "# Context from my IDE setup:\n\n"
+        "## Active file: search-service/server/modules/search_settings.go\n\n"
+        "## Open tabs:\n"
+        "- search_settings.go\n"
+        "- search_irm.go\n\n"
+        "## My request:\n"
+        "[chatgpt-5.6] 继续排查搜索问题"
+    )
+    content = [{"type": "input_text", "text": text}] if content_as_parts else text
+    body = {"input": [{"role": "user", "content": content}]}
+
+    stripped, platform = _check_and_strip_platform_prefix(body)
+
+    assert platform == "chatgpt-5.6"
+    stripped_content = stripped["input"][0]["content"]
+    stripped_text = stripped_content[0]["text"] if content_as_parts else stripped_content
+    assert "## My request:\n继续排查搜索问题" in stripped_text
+    assert "[chatgpt-5.6]" not in stripped_text
+    assert "# Context from my IDE setup:" in stripped_text
+
+
+def test_inner_platform_tag_outside_ide_request_marker_is_not_routed():
+    body = {
+        "input": [
+            {
+                "role": "user",
+                "content": (
+                    "# Context from my IDE setup:\n\n"
+                    "## My request:\n"
+                    "Review this example:\n\n"
+                    "```\n[chatgpt-5.6] not a routing tag\n```"
+                ),
+            }
+        ]
+    }
+
+    stripped, platform = _check_and_strip_platform_prefix(body)
+
+    assert platform is None
+    assert stripped == body
+
+
 def test_code_block_platform_tag_does_not_override_earlier_prefix():
     """[claude] inside a code block must not be treated as a routing prefix.
 
@@ -801,6 +846,30 @@ def test_new_prefix_updates_remembered_session_platform():
     assert shim._resolve_session_platform(Request(), "chatgpt") == "chatgpt"
     assert shim._resolve_session_platform(Request(), "deepseek-pro") == "deepseek-pro"
     assert shim._resolve_session_platform(Request(), None) == "deepseek-pro"
+
+
+def test_current_gpt_model_overrides_remembered_session_platform():
+    shim = ShimServer()
+
+    class Request:
+        headers = {"session_id": "session-current-model"}
+
+    assert shim._resolve_session_platform(Request(), "chatgpt-5.6", {}) == "chatgpt-5.6"
+    assert (
+        shim._resolve_session_platform(
+            Request(), None, {"model": "gpt-5.6-luna"}
+        )
+        == "gpt-5.6-luna"
+    )
+    assert shim._session_platforms["session-current-model"] == "gpt-5.6-luna"
+
+    # An explicit prefix remains higher priority than the request model.
+    assert (
+        shim._resolve_session_platform(
+            Request(), "deepseek-pro", {"model": "gpt-5.6-luna"}
+        )
+        == "deepseek-pro"
+    )
 
 
 def test_deepseek_context_keeps_current_task_and_compacts_optional_tools():

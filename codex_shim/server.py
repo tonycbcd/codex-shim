@@ -679,6 +679,18 @@ class ShimServer:
                     self._session_platforms.pop(next(iter(self._session_platforms)))
                 self._session_platforms[session_id] = explicit_platform
             return explicit_platform
+        requested_model = str((body or {}).get("model") or "").strip().lower()
+        if requested_model.startswith("gpt-") and _chatgpt_platform_upstream_model(
+            requested_model
+        ):
+            if session_id:
+                if (
+                    session_id not in self._session_platforms
+                    and len(self._session_platforms) >= 1024
+                ):
+                    self._session_platforms.pop(next(iter(self._session_platforms)))
+                self._session_platforms[session_id] = requested_model
+            return requested_model
         if not session_id:
             return None
         platform = self._session_platforms.get(session_id)
@@ -2156,43 +2168,28 @@ class ShimServer:
         await response.prepare(request)
         await _safe_write(response, b": codex-shim connected\n\n")
 
-        async def fail_explicit_model(message: str) -> web.StreamResponse:
-            # This is a deterministic provider/model failure, not a broken SSE
-            # transport. Finish the Responses stream normally so Hermes does not
-            # replay a very large request three times.
-            visible_message = f"[{original_client_model}] 请求未执行：{message}"
-            completed = {
-                "type": "response.completed",
+        async def fail_explicit_model(_message: str) -> web.StreamResponse:
+            failed = {
+                "type": "response.failed",
                 "response": {
                     "id": f"resp_error_{uuid.uuid4().hex[:24]}",
                     "object": "response",
                     "created_at": int(time.time()),
                     "completed_at": int(time.time()),
-                    "status": "completed",
+                    "status": "failed",
                     "model": response_model_override or original_client_model,
-                    "error": None,
+                    "error": {
+                        "code": "explicit_model_failed",
+                        "message": "Explicit ChatGPT model failed; provider fallback is disabled",
+                    },
                     "incomplete_details": None,
-                    "output": [
-                        {
-                            "id": f"msg_error_{uuid.uuid4().hex[:24]}",
-                            "type": "message",
-                            "status": "completed",
-                            "role": "assistant",
-                            "content": [
-                                {
-                                    "type": "output_text",
-                                    "text": visible_message,
-                                    "annotations": [],
-                                }
-                            ],
-                        }
-                    ],
+                    "output": [],
                     "usage": normalize_responses_usage(
                         {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
                     ),
                 },
             }
-            await _write_sse(response, completed)
+            await _write_sse(response, failed)
             await _safe_write(response, b"data: [DONE]\n\n")
             try:
                 await response.write_eof()
@@ -2324,8 +2321,14 @@ class ShimServer:
             if model_idx < len(models_to_try):
                 print(f"[shim] Trying next model: {models_to_try[model_idx]}", flush=True)
                 continue
-            # All ChatGPT models exhausted, fallback to OpenAI API
-            print(f"[shim] All ChatGPT models exhausted, trying Claude gateway", flush=True)
+            if upstream_model is not None:
+                print(
+                    f"[shim] Explicit ChatGPT model {original_client_model} failed; "
+                    "provider fallback is disabled",
+                    flush=True,
+                )
+            else:
+                print("[shim] All ChatGPT models exhausted, trying Claude gateway", flush=True)
             timed_out = True
 
         if timed_out:
@@ -5651,10 +5654,22 @@ class ShimServer:
 
         aws_profile = bedrock_aws_profile(route.raw)
         aws_region = bedrock_aws_region(route.raw)
+        try:
+            session = boto3.Session(profile_name=aws_profile or None)
+        except Exception as exc:
+            return web.json_response(
+                {
+                    "error": {
+                        "type": "server_error",
+                        "code": "bedrock_configuration_error",
+                        "message": f"Bedrock initialization failed: {exc}",
+                    }
+                },
+                status=502,
+            )
 
         def _invoke() -> list:
             import json as _json
-            session = boto3.Session(profile_name=aws_profile or None)
             from botocore.config import Config as _BotocoreConfig
             client = session.client(
                 "bedrock-runtime",
@@ -5777,16 +5792,34 @@ class ShimServer:
                 pass
             except Exception as exc:
                 print(f"[shim] Bedrock stream failed model={route.model}: {exc}", flush=True)
-                await _write_sse(
-                    response,
-                    {
-                        "type": "error",
-                        "error": {
-                            "type": "server_error",
-                            "message": f"Bedrock invocation failed: {exc}",
-                        },
-                    },
-                )
+                if as_responses:
+                    failed = state._response("failed")
+                    failed["error"] = {
+                        "code": "server_error",
+                        "message": f"Bedrock invocation failed: {exc}",
+                    }
+                    try:
+                        await _write_sse(
+                            response,
+                            {"type": "response.failed", "response": failed},
+                        )
+                        await _write_sse(response, {"type": "done"})
+                    except ClientDisconnected:
+                        pass
+                else:
+                    try:
+                        await _write_sse(
+                            response,
+                            {
+                                "type": "error",
+                                "error": {
+                                    "type": "server_error",
+                                    "message": f"Bedrock invocation failed: {exc}",
+                                },
+                            },
+                        )
+                    except Exception:
+                        pass
             try:
                 await response.write_eof()
             except Exception:
@@ -6141,6 +6174,12 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
         r'\A[ \t]*\[(gpt-[a-z0-9][a-z0-9._-]*|deepseek-pro|deepseek|chatgpt-6|chatgpt-5\.6|chatgpt-5\.5|chatgpt-5\.4|chatgpt|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi|grok-4\.6|grok-build|grok|gemini)\][ \t]*',
         re.IGNORECASE,
     )
+    # Codex's editor integration wraps the real prompt in an IDE context
+    # envelope. A route tag immediately after this exact marker is at the
+    # beginning of the user's actual request, despite not being at offset zero
+    # of the transport string. Do not search arbitrary inner lines: source
+    # snippets and code blocks may legitimately contain tags like "[claude]".
+    ide_request_marker = re.compile(r"(?m)^## My request:[ \t]*\r?\n")
 
     def normalize_platform(value: str) -> str:
         platform = value.lower()
@@ -6158,8 +6197,19 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
         # string.  Looping with .match() consumes stacked leading prefixes
         # (e.g. "[deepseek][chatgpt-5.6]") while ignoring any [platform]
         # tokens that appear inside body text, quoted lines, or code blocks.
-        last_platform = None
+        head = ""
         remaining = text
+        ide_title = "# Context from my IDE setup:"
+        if remaining.startswith((ide_title + "\n", ide_title + "\r\n")):
+            request_marker = re.search(r"(?m)^## My request:\r?\n", remaining)
+            if request_marker:
+                request_body = remaining[request_marker.end():]
+                leading_whitespace = re.match(r"\s*", request_body)
+                split_at = request_marker.end() + leading_whitespace.end()
+                head = remaining[:split_at]
+                remaining = remaining[split_at:]
+
+        last_platform = None
         while True:
             m = prefix_pattern.match(remaining)
             if not m:
@@ -6168,7 +6218,23 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
             remaining = remaining[m.end():]
         if last_platform is None:
             return text.lstrip(), None
-        return remaining, last_platform
+        return head + remaining, last_platform
+
+    def strip_request_prefixes(text: str) -> tuple[str, str | None]:
+        stripped, platform = strip_all_leading_prefixes(text)
+        if platform:
+            return stripped, platform
+
+        markers = list(ide_request_marker.finditer(text))
+        if not markers:
+            return text, None
+
+        # Use the final marker so quoted/pasted older IDE context cannot win.
+        request_start = markers[-1].end()
+        stripped_request, platform = strip_all_leading_prefixes(text[request_start:])
+        if not platform:
+            return text, None
+        return text[:request_start] + stripped_request, platform
 
     input_data = body.get("input")
     if not input_data:
@@ -6176,7 +6242,7 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
 
     # Handle string input
     if isinstance(input_data, str):
-        stripped, platform = strip_all_leading_prefixes(input_data)
+        stripped, platform = strip_request_prefixes(input_data)
         if platform:
             new_body = dict(body)
             new_body["input"] = stripped
@@ -6196,7 +6262,7 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
             content = item.get("content")
             # Handle string content
             if isinstance(content, str):
-                stripped, platform = strip_all_leading_prefixes(content)
+                stripped, platform = strip_request_prefixes(content)
                 if platform:
                     new_body = dict(body)
                     new_input = list(input_data)
@@ -6214,7 +6280,7 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
                     text = part.get("text") or part.get("input_text")
                     if not text:
                         continue
-                    stripped, platform = strip_all_leading_prefixes(str(text))
+                    stripped, platform = strip_request_prefixes(str(text))
                     if platform:
                         new_body = dict(body)
                         new_input = list(input_data)
