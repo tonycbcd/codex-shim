@@ -1646,6 +1646,9 @@ def test_firefox_idle_observer_reports_only_recent_safe_metadata():
             PerformanceObserver:class {constructor(fn){collect=fn} observe(){}},
             setInterval:fn=>{assert.ok(!poll);poll=fn},addEventListener:()=>{},
         });
+        assert.equal(check(true).current,false);
+        assert.equal(poll,undefined);
+        assert.equal(marks.length,0);
         assert.equal(check().current,false);
         current=true; poll();
         for (const path of ['/api/v0/old','/api/v0/user/current?secret=private','/api/v0/private']) {

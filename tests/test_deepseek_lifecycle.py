@@ -162,3 +162,95 @@ async def test_deepseek_sse_has_one_terminal_event(monkeypatch, tmp_path, ending
         if terminal == 'response.failed':
             assert events[-1]['response']['error']['message']
         assert text.count('[DONE]') == 1
+        if ending == 'response.failed':
+            assert shim._ds.block == server.ds.AUTH
+
+
+def test_deepseek_status_transitions(tmp_path, caplog):
+    ds = server.ds
+    marker = tmp_path / 'account-restricted'
+    state = ds.DeepSeekStatus(marker)
+    for status in ('unknown', 'unknown', 'present'):
+        state.observe(status)
+    assert len(caplog.records) == 2
+    assert state.snapshot('idle')['account'] == 'unknown'
+    state.trip(ds.AUTH)
+    state.observe('present')  # a stale token is not a new login
+    assert state.block == ds.AUTH
+    state.observe('absent')
+    state.observe('present')
+    assert not state.block
+    state.observe('restricted')
+    assert marker.read_bytes() == b''
+    state = ds.DeepSeekStatus(marker)
+    state.observe('present')
+    state.trip(ds.AUTH)
+    assert state.block == ds.RESTRICTED
+
+
+@pytest.mark.asyncio
+async def test_deepseek_monitor_and_private_status(monkeypatch, tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+    shim = ShimServer(tmp_path / 'settings.json')
+    checked = asyncio.Event()
+
+    async def probe():
+        checked.set()
+        return 'missing'
+
+    monkeypatch.setattr(server.ds, 'probe_firefox', probe)
+    monkeypatch.setattr(server, '_get_deepseek_api_key', lambda: 'fixture')
+    app = shim.app()
+    app.cleanup_ctx.append(shim._monitor_deepseek)
+    async with TestClient(TestServer(app)) as client:
+        await asyncio.wait_for(checked.wait(), 1)
+        path = '/api/deepseek/status'
+        assert (await client.get(path)).status == 403
+        r = await client.get(path, headers={'Authorization': 'Bearer fixture'})
+        assert r.status == 200 and 'fixture' not in await r.text()
+        status = await r.json()
+        assert status['browser'] == 'tab_missing' and status['last_checked']
+        assert status['service'] == 'idle'
+        with pytest.raises(server.web.HTTPForbidden):
+            await shim._acquire_deepseek_service()
+        assert shim._deepseek_users == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('code', ['deepseek_web_auth', 'deepseek_web_account_restricted', 'other'])
+async def test_deepseek_http_errors_are_sanitized(monkeypatch, tmp_path, code):
+    from aiohttp import ClientSession, web
+    from aiohttp.test_utils import TestServer
+    shim = ShimServer(tmp_path / 'settings.json')
+
+    async def fail(request):
+        return web.json_response({'error': {'code': code, 'message': 'secret-detail'}}, status=403)
+
+    app = web.Application()
+    app.router.add_post('/v1/responses', fail)
+    async with TestServer(app) as origin, ClientSession() as session:
+        monkeypatch.setattr(server, 'DEEPSEEK_API_BASE', str(origin.make_url('')).rstrip('/'))
+        with pytest.raises(web.HTTPBadGateway if code == 'other' else web.HTTPForbidden) as e:
+            await shim._deepseek_codeproxy_responses(None, {'input': 'test'}, session, api_key='fixture')
+        assert 'secret-detail' not in e.value.text
+        assert shim._ds.block == (None if code == 'other' else code)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('exit_code', [77, 78, 79])
+async def test_deepseek_startup_block_prevents_respawn(tmp_path, monkeypatch, exit_code):
+    from unittest.mock import AsyncMock
+    shim = ShimServer(tmp_path / 'settings.json')
+    launcher = tmp_path / 'run.sh'
+    launcher.touch()
+    monkeypatch.setattr(server, 'DEEPSEEK_RUN_SCRIPT', launcher)
+    monkeypatch.setattr(server, 'DEEPSEEK_LOG_FILE', tmp_path / 'log')
+    monkeypatch.setattr(shim, '_reset_oversized_deepseek_sessions', lambda: None)
+    monkeypatch.setattr(shim, '_stop_deepseek_chrome', AsyncMock())
+    spawn = AsyncMock(return_value=type('Exited', (), {'returncode': exit_code})())
+    monkeypatch.setattr(server.asyncio, 'create_subprocess_exec', spawn)
+    for _ in range(2):
+        with pytest.raises(server.web.HTTPForbidden):
+            await shim._acquire_deepseek_service()
+    spawn.assert_awaited_once()
+    assert shim._deepseek_users == 0

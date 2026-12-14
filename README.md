@@ -73,8 +73,31 @@ The Firefox adapter keeps session mappings in memory only, not in the shared
 legacy sessions.json. Stop the adapter before switching accounts and start a
 fresh Codex thread: client-supplied conversation history is separate.
 No Chrome fallback, credential export or refresh cron job is needed. If Firefox
-signs out, sign in there and retry. Reapply the vendor changes after reinstalling
+signs out, sign in there and wait for the local check. Reapply the vendor changes after reinstalling
 with `bash scripts/apply-deepseek-tool-recovery-patch.sh`.
+
+### DeepSeek local monitoring
+
+The CLI checks the existing Firefox tab at startup and every five minutes when
+BiDi is idle. No navigation, model request or token refresh is performed. The
+adapter releases Firefox after 30 idle seconds; an unhealthy idle worker is
+replaced on demand, never by replaying a conversation. State transitions go to
+the shim log (`deepseek_status`); no external notification is sent.
+
+`GET /api/deepseek/status` requires the **local adapter** bearer key. For example,
+from the repository root, without putting it in command arguments:
+
+```sh
+{ printf 'Authorization: Bearer '; cat .deepseek-web-data/.api-key; printf '\n'; } |
+  curl -fsS -H @- http://127.0.0.1:8765/api/deepseek/status
+```
+
+`last_checked` is Unix time. `present` is local evidence only. If BiDi is busy
+or unavailable, check the loopback listener and other controllers, not the
+password. An auth failure requires observing absence followed by presence; if
+both happened between probes, verify login manually before restarting the shim.
+An explicit suspension persists across restarts. Only after official resolution,
+stop the shim, remove `.deepseek-web-data/account-restricted` and restart it.
 
 ### DeepSeek protocol compatibility
 

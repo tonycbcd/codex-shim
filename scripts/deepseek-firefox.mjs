@@ -14,7 +14,7 @@ const expired = 'DEEPSEEK_WEB_AUTH_EXPIRED';
 
 // Observe the site's own activity even while the adapter is stopped. Only
 // allowlisted event labels and HTTP statuses survive, in this document's timeline.
-export function observeLogin() {
+export function observeLogin(readOnly = false) {
     const prefix = 'codex-shim:auth:';
     const marks = () => performance.getEntriesByType('mark').filter(e => e.name.startsWith(prefix));
     const signedIn = () => {
@@ -29,6 +29,7 @@ export function observeLogin() {
     if (Array.from(notices).some(n => restrictedError({message:n.textContent}))) {
         throw Error('DEEPSEEK_WEB_ACCOUNT_RESTRICTED');
     }
+    if (readOnly) return {current};
     if (!performance.getEntriesByName(prefix + 'active').length) {
         let last = current;
         const mark = name => performance.mark(prefix + name);

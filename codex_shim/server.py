@@ -30,6 +30,7 @@ from .cursor_passthrough import (
     iter_cursor_agent_events,
 )
 from . import router as router_module
+from . import deepseek_status as ds
 from .hostguard import build_allowed_hosts, host_guard_middleware
 from .settings import (
     CHATGPT_MODEL_SLUG,
@@ -647,6 +648,7 @@ class ShimServer:
        self._session: ClientSession | None = None
        self._deepseek_lock = asyncio.Lock()
        self._chatgpt_auth_lock = asyncio.Lock()
+       self._ds = ds.DeepSeekStatus()
        self._deepseek_users = 0
        self._deepseek_process: asyncio.subprocess.Process | None = None
        self._deepseek_log_handle: Any | None = None
@@ -1243,6 +1245,7 @@ class ShimServer:
             middlewares=[host_guard_middleware(allowed_hosts)],
         )
         app.router.add_get("/health", self.health)
+        app.router.add_get("/api/deepseek/status", self.deepseek_status)
         app.router.add_get("/v1/models", self.models)
         app.router.add_post("/v1/chat/completions", self.chat_completions)
         app.router.add_post("/v1/messages", self.anthropic_messages)
@@ -1254,7 +1257,42 @@ class ShimServer:
         app.on_cleanup.append(self._cleanup)
         return app
 
+    async def deepseek_status(self, request: web.Request) -> web.Response:
+        key = _get_deepseek_api_key()
+        if not key or not secrets.compare_digest(request.headers.get("Authorization", "").encode(),
+                                                 f"Bearer {key}".encode()):
+            raise web.HTTPForbidden()
+        process = self._deepseek_process
+        service = "idle" if process is None else "running" if process.returncode is None else "failed"
+        if self._ds.issue == "adapter_failed":
+            service = "failed"
+        return web.json_response(self._ds.snapshot(service), headers={"Cache-Control": "no-store"})
+
+    async def _monitor_deepseek(self, app):
+        async def monitor():
+            while True:
+                try:
+                    async with self._deepseek_lock:
+                        # The active adapter owns BiDi. Never compete with it or stop a live request.
+                        if not self._deepseek_users and self._ds.block != ds.RESTRICTED:
+                            if self._deepseek_process is None:
+                                self._ds.observe(await ds.probe_firefox())
+                            elif not await self._deepseek_healthcheck():
+                                self._ds.notice("adapter_failed")
+                                await self._stop_deepseek_service()
+                except Exception:
+                    self._ds.observe("unknown")
+                await asyncio.sleep(300)
+        task = asyncio.create_task(monitor())
+        try:
+            yield
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def _cleanup(self, _app: web.Application) -> None:
+        if self._deepseek_idle_handle:
+            self._deepseek_idle_handle.cancel()
         if self._session and not self._session.closed:
             await self._session.close()
         await self._stop_deepseek_service()
@@ -1264,14 +1302,17 @@ class ShimServer:
         try:
             async with ClientSession(timeout=timeout) as session:
                 async with session.get(f"{DEEPSEEK_API_BASE}/health") as response:
-                    return response.status < 500
+                    return response.status == 200
         except Exception:
             return False
 
     async def _start_deepseek_service(self) -> None:
         process = self._deepseek_process
-        if process is not None and process.returncode is None:
-            return
+        if process is not None:
+            if process.returncode is None and await self._deepseek_healthcheck():
+                return
+            self._ds.notice("adapter_failed")
+            await self._stop_deepseek_service()
         if not DEEPSEEK_RUN_SCRIPT.is_file():
             raise RuntimeError(f"DeepSeek launcher not found: {DEEPSEEK_RUN_SCRIPT}")
 
@@ -1297,12 +1338,9 @@ class ShimServer:
             if process is None or process.returncode is not None:
                 code = None if process is None else process.returncode
                 await self._stop_deepseek_service()
-                if code == 79:
-                    raise web.HTTPForbidden(text="DeepSeek Web 账号受限，已停止请求。请查看官网通知或联系官方支持。")
-                if code == 78:
-                    raise web.HTTPForbidden(text="请在 Firefox 普通窗口打开 chat.deepseek.com 并保持该标签页开启。")
-                if code == 77:
-                    raise web.HTTPForbidden(text="DeepSeek Web 登录已失效，请在 Firefox 重新登录 chat.deepseek.com 后重试。")
+                if code in (77, 78, 79):
+                    self._ds.trip({77: ds.AUTH, 78: ds.MISSING, 79: ds.RESTRICTED}[code])
+                    self._ds.check()
                 raise RuntimeError(f"DeepSeek Web API exited during startup (code={code})")
             if await self._deepseek_healthcheck():
                 print(f"[shim] DeepSeek Web API started on demand pid={process.pid}", flush=True)
@@ -1444,18 +1482,30 @@ class ShimServer:
 
     async def _acquire_deepseek_service(self) -> None:
         async with self._deepseek_lock:
+            self._ds.check()
             # Cancel any pending idle-stop timer
             if self._deepseek_idle_handle is not None:
                 self._deepseek_idle_handle.cancel()
                 self._deepseek_idle_handle = None
             if self._deepseek_users == 0:
-                await self._start_deepseek_service()
+                try:
+                    await self._start_deepseek_service()
+                except web.HTTPForbidden:
+                    raise
+                except Exception:
+                    self._ds.notice("adapter_failed")
+                    raise
+                self._ds.observe("present")
+                self._ds.notice(None)
             self._deepseek_users += 1
 
     async def _release_deepseek_service(self) -> None:
         async with self._deepseek_lock:
             self._deepseek_users = max(0, self._deepseek_users - 1)
             if self._deepseek_users == 0:
+                if self._ds.block:
+                    await self._stop_deepseek_service()
+                    return
                 # Schedule stop after idle timeout instead of stopping immediately
                 self._deepseek_idle_handle = asyncio.get_event_loop().call_later(
                     self._deepseek_idle_seconds, lambda: asyncio.ensure_future(self._idle_stop_deepseek())
@@ -4619,10 +4669,16 @@ class ShimServer:
             flush=True,
         )
         if upstream.status >= 400:
-            err_text = await upstream.text()
-            raise web.HTTPBadGateway(
-                text=f"DeepSeek Web failed ({upstream.status}): {err_text}"
-            )
+            try:
+                detail = await upstream.json(content_type=None)
+            except ValueError:
+                detail = None
+            error = detail.get("error") if isinstance(detail, dict) else None
+            code = error.get("code") if isinstance(error, dict) else None
+            if isinstance(code, str) and code in ds.MESSAGES:
+                self._ds.trip(code)
+                self._ds.check()
+            raise web.HTTPBadGateway(text=f"DeepSeek Web failed ({upstream.status})")
 
         if forwarded_body["stream"] is not True:
             try:
@@ -4648,6 +4704,7 @@ class ShimServer:
         )
         await downstream.prepare(request)
         response_id = f"resp_web_{uuid.uuid4().hex}"
+        failure_code = "deepseek_web_stream_error"
         failure = "DeepSeek Web 上游流提前关闭，任务未完成。"
         terminal = False
         try:
@@ -4662,8 +4719,16 @@ class ShimServer:
                 if not isinstance(payload, dict):
                     break
                 kind = payload.get("type")
+                if kind in ("error", "response.failed"):
+                    obj = payload.get("response") if kind == "response.failed" else payload
+                    error = obj.get("error", obj) if isinstance(obj, dict) else None
+                    code = error.get("code") if isinstance(error, dict) else None
+                    if isinstance(code, str) and code in ds.MESSAGES:
+                        self._ds.trip(code)
+                        failure_code = code
+                        obj["error"] = {"code": code, "message": ds.MESSAGES[code]}
                 if kind == "error":
-                    failure = "DeepSeek Web 请求失败，请检查网页连接和登录状态。"
+                    failure = ds.MESSAGES.get(failure_code, "DeepSeek Web 请求失败，请检查网页连接和登录状态。")
                     break
                 if isinstance(payload.get("response"), dict):
                     response_id = payload["response"].get("id") or response_id
@@ -4688,7 +4753,7 @@ class ShimServer:
                 "type": "response.failed",
                 "response": {"id": response_id, "object": "response", "model": platform,
                              "created_at": int(time.time()), "status": "failed", "output": [],
-                             "error": {"code": "deepseek_web_stream_error", "message": failure}},
+                             "error": {"code": failure_code, "message": failure}},
             })
         await downstream.write(b"data: [DONE]\n\n")
         await downstream.write_eof()
@@ -9557,7 +9622,11 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     shim = ShimServer(args.settings, host=args.host)
-    web.run_app(shim.app(), host=args.host, port=args.port, handle_signals=True)
+    app = shim.app()
+    if _deepseek_available():
+        shim._ds = ds.DeepSeekStatus(DEEPSEEK_RUN_SCRIPT.with_name("account-restricted"))
+        app.cleanup_ctx.append(shim._monitor_deepseek)
+    web.run_app(app, host=args.host, port=args.port, handle_signals=True)
 
 
 if __name__ == "__main__":
