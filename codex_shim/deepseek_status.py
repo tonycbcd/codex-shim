@@ -6,10 +6,16 @@ import time
 
 from aiohttp import web
 
+EMPTY_MESSAGE = 'DeepSeek Web 未返回有效正文或工具调用，任务未完成。'
 AUTH = 'deepseek_web_auth'
 MISSING = 'deepseek_web_tab_missing'
 RESTRICTED = 'deepseek_web_account_restricted'
+BUSY = 'deepseek_browser_busy'
+OFFLINE = 'deepseek_browser_offline'
+BROWSER_ERRORS = {BUSY: 'busy', OFFLINE: 'offline'}
 MESSAGES = {
+    BUSY: 'Firefox 控制会话不可用，请检查其他控制器或残留会话，等待本地复检。',
+    OFFLINE: 'Firefox 调试连接不可用，请检查本机调试端口，等待本地复检。',
     AUTH: 'DeepSeek Web 登录已失效，请重新登录并等待本地检查。',
     MISSING: '请在 Firefox 普通窗口打开 chat.deepseek.com 并保持标签页开启。',
     RESTRICTED: 'DeepSeek Web 账号受限，已停止请求，请查看官网通知或联系官方支持。',
@@ -22,12 +28,19 @@ async def probe_firefox():
     proc = await asyncio.create_subprocess_exec(
         'node', str(PROBE), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
-        data, _ = await asyncio.wait_for(proc.communicate(), 10)
+        try:
+            data, _ = await asyncio.wait_for(proc.communicate(), 10)
+        except asyncio.TimeoutError:
+            return 'unknown'
         return data.strip().decode('ascii') if proc.returncode == 0 else 'unknown'
     finally:
         if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), 12)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
 
 
 class DeepSeekStatus:
@@ -56,6 +69,9 @@ class DeepSeekStatus:
                 pass
             except OSError:
                 log.error('DeepSeek restriction could not be persisted')
+        if code in BROWSER_ERRORS:
+            self.browser = BROWSER_ERRORS[code]
+            self.login = 'unknown'
         if code == AUTH:
             self.login = 'expired'
         if code == MISSING:
@@ -65,11 +81,13 @@ class DeepSeekStatus:
             self.block = code
         self.notice(self.block)
 
-    def observe(self, state):
+    def observe(self, state, *, manual=False):
         if self.block == RESTRICTED:
             return
         self.last_checked = int(time.time())
-        if state == 'restricted':
+        if state in ('busy', 'offline'):
+            self.trip(BUSY if state == 'busy' else OFFLINE)
+        elif state == 'restricted':
             self.trip(RESTRICTED)
         elif state == 'missing':
             self.trip(MISSING)
@@ -79,7 +97,7 @@ class DeepSeekStatus:
                 self.trip(AUTH)
                 self.seen_absent = True
                 self.login = 'absent'
-            elif self.block != AUTH or self.seen_absent:
+            elif self.block != AUTH or self.seen_absent or manual:
                 self.login = 'present'
                 self.seen_absent = False
                 self.block = None
@@ -91,6 +109,8 @@ class DeepSeekStatus:
             self.notice(self.block or 'browser_unavailable')
 
     def check(self):
+        if self.block in BROWSER_ERRORS:
+            raise web.HTTPServiceUnavailable(text=MESSAGES[self.block], headers={'Retry-After': '300'})
         if self.block:
             raise web.HTTPForbidden(text=MESSAGES[self.block])
 

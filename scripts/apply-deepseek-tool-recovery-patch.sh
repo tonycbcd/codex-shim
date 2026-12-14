@@ -68,3 +68,8 @@ apply_patch_once \
   'new FirefoxWeb()' \
   vendor/deepseek-web-api/dist/index.js
 git apply --reverse --check patches/deepseek-firefox.patch
+apply_patch_once \
+  patches/deepseek-no-reasoning-fallback.patch \
+  'DeepSeek Web empty response' \
+  vendor/deepseek-web-api/dist/deepseek/chatStream.js
+git apply --reverse --check patches/deepseek-no-reasoning-fallback.patch

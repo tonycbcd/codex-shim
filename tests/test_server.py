@@ -447,7 +447,7 @@ def test_sanitize_deepseek_codeproxy_event_suppresses_internal_delta():
     assert _sanitize_deepseek_codeproxy_event(payload, "[deepseek-pro]") is None
 
 
-def test_sanitize_deepseek_completed_payload_replaces_internal_only_message():
+def test_sanitize_deepseek_completed_payload_keeps_call_without_fake_success():
     payload = {
         "type": "response.completed",
         "response": {
@@ -474,8 +474,8 @@ def test_sanitize_deepseek_completed_payload_replaces_internal_only_message():
     sanitized = _sanitize_deepseek_completed_payload(payload, "[deepseek-pro]")
     messages = [item for item in sanitized["response"]["output"] if item.get("type") == "message"]
 
-    assert messages
-    assert messages[-1]["content"][0]["text"] == "[deepseek-pro] 已完成工具执行，请查看上方命令结果与代码变更。"
+    assert not messages
+    assert sanitized["response"]["output"] == [payload["response"]["output"][0]]
 
 
 async def test_claude_fallback_uses_configured_kiro_gateway(monkeypatch):
@@ -1557,7 +1557,8 @@ async def test_deepseek_running_uses_codeproxy_responses_endpoint(
                 "object": "response",
                 "status": "completed",
                 "model": "deepseek",
-                "output": [],
+                "output": [{"type": "message", "role": "assistant",
+                            "content": [{"type": "output_text", "text": "ok"}]}],
                 "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
             }
         )

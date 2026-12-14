@@ -79,8 +79,12 @@ export class FirefoxWeb {
     pending = new Map();
     tabs = new Map();
     realms = new Map();
+    cancellations = new Map();
     seq = 0;
-    async connect() {
+    connect() {
+        return this.opening ??= this.open();
+    }
+    async open() {
         const port = Number(process.env.DS_FIREFOX_PORT || 9222);
         const ws = this.ws = new WebSocket(`ws://127.0.0.1:${port}/session`);
         ws.onmessage = ({data}) => {
@@ -91,6 +95,8 @@ export class FirefoxWeb {
             else call.reject(new Error(`Firefox BiDi: ${error}`));
         };
         ws.onclose = () => {
+            if (ws !== this.ws) return;
+            this.connected = false;
             for (const call of this.pending.values()) call.reject(new Error('Firefox disconnected'));
         };
         await new Promise((resolve, reject) => {
@@ -98,10 +104,11 @@ export class FirefoxWeb {
             ws.onopen = () => { clearTimeout(timer); resolve(); };
             ws.onerror = () => { clearTimeout(timer); reject(new Error('Firefox unavailable')); };
         });
-        await this.rpc('session.new', {capabilities: {}});
+        await this.rpc('session.new', {capabilities: {}}, 3000);
         this.connected = true;
     }
     async rpc(method, params, ms = 10000) {
+        if (this.ws?.readyState !== WebSocket.OPEN) throw Error('Firefox disconnected');
         const id = ++this.seq;
         let timer;
         try {
@@ -113,6 +120,7 @@ export class FirefoxWeb {
         } finally { clearTimeout(timer); this.pending.delete(id); }
     }
     async tab(inspectLogin = false) {
+        if (this.closing) throw Error('Firefox disconnected');
         const {contexts} = await this.rpc('browsingContext.getTree', {maxDepth: 0});
         const pages = contexts.filter(c => c.userContext === 'default' && c.url.startsWith(origin + '/'));
         const page = pages.find(c => !/^\/(sign_in|login)(?:[/?#]|$)/.test(new URL(c.url).pathname));
@@ -124,11 +132,15 @@ export class FirefoxWeb {
         return slot;
     }
     async release(slot) {
+        this.cancellations.get(slot)?.();
+        this.cancellations.delete(slot);
         const realm = this.realms.get(slot);
         if (realm) {
             await this.rpc('script.callFunction', {
                 target: {realm}, awaitPromise: false,
                 functionDeclaration: `() => {
+                    globalThis.requestAbort?.abort();
+                    delete globalThis.requestAbort;
                     delete globalThis.prepared;
                     globalThis.reader?.cancel().catch(() => {});
                     delete globalThis.reader;
@@ -138,11 +150,21 @@ export class FirefoxWeb {
         this.realms.delete(slot);
         this.tabs.delete(slot);
     }
-    async close() {
-        await Promise.all([...this.tabs.keys()].map(t => this.release(t)));
-        if (this.connected) await this.rpc('session.end', {}, 2000).catch(() => {});
-        this.connected = false;
-        this.ws?.close();
+    close() {
+        return this.closing ??= this.finish();
+    }
+    async finish() {
+        // A signal may arrive before session.new returns. Only end a session we created.
+        try { await this.opening; } catch { /* no ownership */ }
+        try {
+            await Promise.allSettled([...this.tabs.keys()].map(t => this.release(t)));
+            if (this.connected) await this.rpc('session.end', {}, 2000);
+        } catch {
+            console.warn('[deepseek-web] session_end_failed');
+        } finally {
+            this.connected = false;
+            this.ws?.close();
+        }
     }
     async run(context, code, arg = null) {
         if (!this.tabs.has(context)) throw new Error('Firefox tab released');
@@ -183,19 +205,34 @@ export class FirefoxWeb {
             } finally { await this.release(tab); }
         } catch (e) { await this.close(); throw e; }
     }
-    async prepare(options) {
+    async prepare(options, signal) {
         if (this.blocked) throw new Error(restricted);
         const tab = await this.tab();
         try {
+            if (signal) {
+                signal.throwIfAborted();
+                const abort = () => {
+                    // Cancel this sandbox only. Do not release/reuse its slot before the RPC settles.
+                    void this.rpc('script.callFunction', {
+                        target: {context: this.tabs.get(tab), sandbox: `codex-shim-${tab}`},
+                        functionDeclaration: '() => { globalThis.requestAbort?.abort(); }',
+                        awaitPromise: false,
+                    }, 2000).catch(() => {});
+                };
+                signal.addEventListener('abort', abort, {once: true});
+                this.cancellations.set(tab, () => signal.removeEventListener('abort', abort));
+            }
             const sessionId = await this.run(tab, `async options => {
                 const notices = document.querySelectorAll('[role="alert"], [role="alertdialog"]');
                 if (Array.from(notices).some(n => restrictedError({message:n.textContent}))) {
                     throw Error('DEEPSEEK_WEB_ACCOUNT_RESTRICTED');
                 }
+                globalThis.requestAbort = new AbortController();
                 const prepared = await (${PREPARE_SCRIPT})(options);
                 globalThis.prepared = prepared;
                 return prepared.sessionId;
             }`, {...options, headers: CLIENT_HEADERS, targetPath: COMPLETION_PATH});
+            signal?.throwIfAborted();
             return {tab, sessionId};
         } catch (e) { await this.release(tab); throw e; }
     }
@@ -204,7 +241,7 @@ export class FirefoxWeb {
             await this.run(tab, async ({path, headers, body}) => {
                 const {token, powHeader} = globalThis.prepared;
                 delete globalThis.prepared;
-                const response = await fetch(path, {method: 'POST', redirect: 'error',
+                const response = await fetch(path, {method: 'POST', redirect: 'error', signal: globalThis.requestAbort?.signal,
                     headers: {...headers, authorization: `Bearer ${token}`, 'content-type': 'application/json',
                         accept: 'text/event-stream', 'x-ds-pow-response': powHeader}, body: JSON.stringify(body)});
                 if (!response.ok || !response.headers.get('content-type')?.includes('text/event-stream')) {

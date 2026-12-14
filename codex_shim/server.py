@@ -1246,6 +1246,7 @@ class ShimServer:
         )
         app.router.add_get("/health", self.health)
         app.router.add_get("/api/deepseek/status", self.deepseek_status)
+        app.router.add_post("/api/deepseek/recheck", self.deepseek_recheck)
         app.router.add_get("/v1/models", self.models)
         app.router.add_post("/v1/chat/completions", self.chat_completions)
         app.router.add_post("/v1/messages", self.anthropic_messages)
@@ -1257,11 +1258,29 @@ class ShimServer:
         app.on_cleanup.append(self._cleanup)
         return app
 
-    async def deepseek_status(self, request: web.Request) -> web.Response:
+    @staticmethod
+    def _check_deepseek_admin(request: web.Request) -> None:
         key = _get_deepseek_api_key()
         if not key or not secrets.compare_digest(request.headers.get("Authorization", "").encode(),
                                                  f"Bearer {key}".encode()):
             raise web.HTTPForbidden()
+
+    async def deepseek_recheck(self, request: web.Request) -> web.Response:
+        self._check_deepseek_admin(request)
+        async with self._deepseek_lock:
+            if self._ds.block == ds.RESTRICTED:
+                self._ds.check()
+            if self._deepseek_users or self._deepseek_process is not None:
+                raise web.HTTPConflict(text="DeepSeek adapter is active")
+            try:
+                state = await ds.probe_firefox()
+            except OSError:
+                state = "unknown"
+            self._ds.observe(state, manual=True)
+        return await self.deepseek_status(request)
+
+    async def deepseek_status(self, request: web.Request) -> web.Response:
+        self._check_deepseek_admin(request)
         process = self._deepseek_process
         service = "idle" if process is None else "running" if process.returncode is None else "failed"
         if self._ds.issue == "adapter_failed":
@@ -1325,6 +1344,7 @@ class ShimServer:
         await self._stop_deepseek_chrome()
         DEEPSEEK_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         self._deepseek_log_handle = DEEPSEEK_LOG_FILE.open("ab", buffering=0)
+        os.fchmod(self._deepseek_log_handle.fileno(), 0o600)
         self._deepseek_process = await asyncio.create_subprocess_exec(
             str(DEEPSEEK_RUN_SCRIPT),
             stdout=self._deepseek_log_handle,
@@ -1338,8 +1358,9 @@ class ShimServer:
             if process is None or process.returncode is not None:
                 code = None if process is None else process.returncode
                 await self._stop_deepseek_service()
-                if code in (77, 78, 79):
-                    self._ds.trip({77: ds.AUTH, 78: ds.MISSING, 79: ds.RESTRICTED}[code])
+                reasons = {77: ds.AUTH, 78: ds.MISSING, 79: ds.RESTRICTED, 80: ds.BUSY, 81: ds.OFFLINE}
+                if code in reasons:
+                    self._ds.trip(reasons[code])
                     self._ds.check()
                 raise RuntimeError(f"DeepSeek Web API exited during startup (code={code})")
             if await self._deepseek_healthcheck():
@@ -1420,7 +1441,7 @@ class ShimServer:
             except ProcessLookupError:
                 pass
             try:
-                await asyncio.wait_for(process.wait(), timeout=5)
+                await asyncio.wait_for(process.wait(), timeout=12)
             except asyncio.TimeoutError:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
@@ -1490,7 +1511,7 @@ class ShimServer:
             if self._deepseek_users == 0:
                 try:
                     await self._start_deepseek_service()
-                except web.HTTPForbidden:
+                except (web.HTTPForbidden, web.HTTPServiceUnavailable):
                     raise
                 except Exception:
                     self._ds.notice("adapter_failed")
@@ -4288,7 +4309,7 @@ class ShimServer:
 
         try:
             await self._acquire_deepseek_service()
-        except web.HTTPForbidden:
+        except (web.HTTPForbidden, web.HTTPServiceUnavailable):
             raise
         except Exception as exc:
             raise web.HTTPServiceUnavailable(
@@ -4298,17 +4319,20 @@ class ShimServer:
                 )
             )
 
-        session = ClientSession(timeout=self.timeout)
+        session = ClientSession(timeout=ClientTimeout(total=180, sock_connect=5, sock_read=155))
+        task = asyncio.create_task(self._deepseek_passthrough_running(request, body, session, path=path))
         try:
-            return await self._deepseek_passthrough_running(
-                request,
-                body,
-                session,
-                path=path,
-            )
+            # aiohttp can keep a handler alive after a client disconnects before the first delta.
+            while not task.done():
+                await asyncio.wait({task}, timeout=1)
+                if not task.done() and (request.transport is None or request.transport.is_closing()):
+                    raise asyncio.CancelledError
+            return await task
         finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
             await session.close()
-            await self._release_deepseek_service()
+            await asyncio.shield(self._release_deepseek_service())
 
     async def _deepseek_passthrough_running(
         self,
@@ -4646,12 +4670,12 @@ class ShimServer:
         try:
             upstream = await _asyncio.wait_for(
                 session.post(url, json=forwarded_body, headers=headers),
-                timeout=120,
+                timeout=155,
             )
         except _asyncio.TimeoutError:
             raise web.HTTPGatewayTimeout(
                 text=(
-                    "DeepSeek timed out after 120 seconds; explicit DeepSeek "
+                    "DeepSeek timed out waiting for response headers; explicit DeepSeek "
                     "requests will not switch models"
                 )
             )
@@ -4671,28 +4695,38 @@ class ShimServer:
         if upstream.status >= 400:
             try:
                 detail = await upstream.json(content_type=None)
-            except ValueError:
+            except asyncio.TimeoutError:
+                raise web.HTTPGatewayTimeout(text="DeepSeek Web response timeout") from None
+            except (ValueError, ClientError):
                 detail = None
+            finally:
+                upstream.close()
             error = detail.get("error") if isinstance(detail, dict) else None
             code = error.get("code") if isinstance(error, dict) else None
             if isinstance(code, str) and code in ds.MESSAGES:
                 self._ds.trip(code)
                 self._ds.check()
+            if code == "deepseek_web_empty":
+                raise web.HTTPBadGateway(text=ds.EMPTY_MESSAGE)
+            if code == "deepseek_web_timeout":
+                raise web.HTTPGatewayTimeout(text="DeepSeek Web 响应超时，任务未完成。")
             raise web.HTTPBadGateway(text=f"DeepSeek Web failed ({upstream.status})")
 
         if forwarded_body["stream"] is not True:
             try:
-                payload = await upstream.json()
-            except Exception:
-                payload = json.loads(await upstream.text())
-            if isinstance(payload, dict):
-                payload = self._attach_cost_to_responses_payload(
-                    request,
-                    payload,
-                    model_name=ds_model,
-                    provider="deepseek",
-                )
-            return web.json_response(payload)
+                payload = await upstream.json(content_type=None)
+            except asyncio.TimeoutError:
+                raise web.HTTPGatewayTimeout(text="DeepSeek Web response timeout") from None
+            except (ValueError, ClientError):
+                raise web.HTTPBadGateway(text="DeepSeek Web invalid response") from None
+            finally:
+                upstream.close()
+            event = _sanitize_deepseek_completed_payload(
+                {"type": "response.completed", "response": payload}, source_tag)
+            if event["type"] != "response.completed":
+                raise web.HTTPBadGateway(text=ds.EMPTY_MESSAGE)
+            return web.json_response(self._attach_cost_to_responses_payload(
+                request, event["response"], model_name=ds_model, provider="deepseek"))
 
         downstream = web.StreamResponse(
             status=upstream.status,
@@ -4735,15 +4769,19 @@ class ShimServer:
                 elif kind in {"response.completed", "response.failed", "response.incomplete"}:
                     break
                 _rewrite_response_model(payload, platform)
-                payload = _ensure_source_tag_on_response_completed(payload, source_tag)
                 payload = _sanitize_deepseek_codeproxy_event(payload, source_tag)
                 if payload is None:
                     continue
+                if kind == "response.completed" and payload["type"] == "response.failed":
+                    failure_code, failure = "deepseek_web_empty", ds.EMPTY_MESSAGE
+                    break
                 await _write_sse(downstream, payload)
                 if kind in {"response.completed", "response.failed", "response.incomplete"}:
                     terminal = True
                     break
-        except (ClientError, asyncio.TimeoutError) as exc:
+        except asyncio.TimeoutError:
+            failure_code, failure = "deepseek_web_timeout", "DeepSeek Web 响应超时，任务未完成。"
+        except ClientError as exc:
             print(f"[shim] DeepSeek upstream stream error: {type(exc).__name__}", flush=True)
         finally:
             upstream.close()
@@ -6606,47 +6644,36 @@ def _sanitize_deepseek_completed_payload(
         return payload
     response_obj = payload.get("response")
     if not isinstance(response_obj, dict):
-        return payload
+        response_obj = {}
     output = response_obj.get("output")
-    if not isinstance(output, list):
-        return payload
-
+    patched_output = []
+    usable = False
+    for item in output if isinstance(output, list) else []:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind == "message" and item.get("role", "assistant") == "assistant":
+            item, visible = _sanitize_deepseek_output_item({**item, "role": "assistant"}, source_tag)
+            usable |= visible
+        elif kind in ("function_call", "custom_tool_call"):
+            args = item.get("arguments" if kind == "function_call" else "input")
+            if not _deepseek_function_name(item) or not isinstance(args, str) or not args.strip():
+                continue
+            if kind == "function_call":
+                try:
+                    if not isinstance(json.loads(args), dict):
+                        continue
+                except ValueError:
+                    continue
+            usable = True
+        if item is not None:
+            patched_output.append(item)
+    if not usable or response_obj.get("status", "completed") != "completed" or response_obj.get("error"):
+        return {"type": "response.failed", "response": {
+            "id": response_obj.get("id"), "status": "failed", "output": [],
+            "error": {"code": "deepseek_web_empty", "message": ds.EMPTY_MESSAGE}}}
     patched_payload = dict(payload)
     patched_response = dict(response_obj)
-    patched_output: list[dict[str, Any]] = []
-    saw_function_call = False
-    saw_visible_assistant_text = False
-
-    for item in output:
-        if not isinstance(item, dict):
-            patched_output.append(item)
-            continue
-        if item.get("type") == "function_call":
-            saw_function_call = True
-            patched_output.append(item)
-            continue
-        cleaned_item, visible = _sanitize_deepseek_output_item(item, source_tag)
-        if cleaned_item is not None:
-            patched_output.append(cleaned_item)
-        if item.get("type") == "message" and item.get("role") == "assistant" and visible:
-            saw_visible_assistant_text = True
-
-    if not saw_visible_assistant_text:
-        fallback_text = (
-            f"{source_tag} 已完成工具执行，请查看上方命令结果与代码变更。"
-            if saw_function_call and source_tag
-            else (source_tag or "Completed.")
-        )
-        patched_output.append(
-            {
-                "id": f"msg_ds_{int(time.time() * 1000)}",
-                "type": "message",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": fallback_text, "annotations": []}],
-            }
-        )
-
     patched_response["output"] = patched_output
     patched_payload["response"] = patched_response
     return patched_payload
@@ -6660,8 +6687,9 @@ def _sanitize_deepseek_codeproxy_event(
     if event_type == "response.output_text.delta":
         delta = payload.get("delta")
         if isinstance(delta, str):
-            cleaned = _sanitize_deepseek_output_text(delta, None)
-            if not cleaned:
+            # Deltas are fragments, not complete messages: preserve whitespace and indentation.
+            cleaned = _strip_leading_source_tags(delta) if delta.lstrip().startswith("[deepseek") else delta
+            if not cleaned or _is_deepseek_internal_result_text(cleaned):
                 return None
             patched = dict(payload)
             patched["delta"] = cleaned
@@ -7032,44 +7060,21 @@ def _deepseek_tool_call_stats(items: list[Any]) -> dict[str, int]:
     }
 
 
+def _deepseek_edit_task(text: str) -> bool:
+    if re.search(r"只读|巡检|不要修改|不改动|read[- ]only|do not (?:edit|modify)", text, re.I):
+        return False
+    return bool(re.search(r"\b(fix|implement|edit|modify|patch|change|update|write|create|refactor)\b|"
+                          r"修复|修改|改造|实现|补丁|更新|新增|调整|重构", text, re.I))
+
+
 def _build_deepseek_finish_guidance(input_items: list[Any], latest_user_text: str) -> str | None:
-    stats = _deepseek_tool_call_stats(input_items)
-    tool_call_count = stats["tool_call_count"]
-    exploratory_calls = stats["exploratory_calls"]
-    recent_exploratory_streak = stats["recent_exploratory_streak"]
-    edit_attempts = stats["edit_attempts"]
-    item_count = len(input_items)
-    implementation_task = bool(
-        re.search(
-            r"\b(fix|implement|edit|modify|patch|change|update|write|create|refactor)\b|"
-            r"修|改|实现|补丁|更新|新增|调整",
-            latest_user_text.lower(),
-        )
-    )
-    analysis_only = not implementation_task
-    tool_threshold = 5 if implementation_task else 8
-    exploratory_threshold = 3 if implementation_task else 6
-    streak_threshold = 2 if implementation_task else 4
-    item_threshold = 48 if implementation_task else 80
-    if (
-        tool_call_count < tool_threshold
-        and exploratory_calls < exploratory_threshold
-        and recent_exploratory_streak < streak_threshold
-        and item_count < item_threshold
-    ):
+    if not _deepseek_edit_task(latest_user_text):
         return None
-    task_mode = (
-        "This looks analysis-only, so prefer a concrete conclusion now."
-        if analysis_only
-        else "This is an execution task, so either edit now or stop with one exact blocker."
-    )
-    return (
-        f"{DEEPSEEK_FINISHING_RULES}\n"
-        f"- Current pressure: {tool_call_count} tool calls, "
-        f"{exploratory_calls} exploratory calls, recent exploratory streak {recent_exploratory_streak}, "
-        f"{edit_attempts} edit attempts, {item_count} input items.\n"
-        f"- {task_mode}"
-    )
+    stats = _deepseek_tool_call_stats(input_items)
+    if (stats["tool_call_count"] < 5 and stats["exploratory_calls"] < 3
+            and stats["recent_exploratory_streak"] < 2 and len(input_items) < 48):
+        return None
+    return DEEPSEEK_FINISHING_RULES
 
 
 def _deepseek_is_skill_worthy_request(latest_user_text: str) -> bool:
@@ -7117,13 +7122,7 @@ def _build_deepseek_skill_guidance(latest_user_text: str) -> str | None:
 
 
 def _deepseek_should_force_execution_tools(stats: dict[str, int], latest_user_text: str) -> bool:
-    implementation_task = bool(
-        re.search(
-            r"\b(fix|implement|edit|modify|patch|change|update|write|create|refactor)\b|"
-            r"修|改|实现|补丁|更新|新增|调整",
-            latest_user_text.lower(),
-        )
-    )
+    implementation_task = _deepseek_edit_task(latest_user_text)
     return bool(
         implementation_task
         and stats.get("tool_call_count", 0) >= 6
@@ -7197,14 +7196,15 @@ def _sanitize_deepseek_body(body: dict[str, Any]) -> dict[str, Any]:
             latest_user_text = f"{previous_text}\n{continuation_text}"
             if not _is_deepseek_continuation(previous_text):
                 break
-    deepseek_stats = _deepseek_tool_call_stats(input_items)
+    task_items = input_items[latest_user_index or 0:]
+    deepseek_stats = _deepseek_tool_call_stats(task_items)
     skill_discovery_guidance = _build_deepseek_skill_discovery_guidance(latest_user_text)
     if skill_discovery_guidance:
         instruction_blocks.append(skill_discovery_guidance)
     skill_guidance = _build_deepseek_skill_guidance(latest_user_text)
     if skill_guidance:
         instruction_blocks.append(skill_guidance)
-    finish_guidance = _build_deepseek_finish_guidance(input_items, latest_user_text)
+    finish_guidance = _build_deepseek_finish_guidance(task_items, latest_user_text)
     if finish_guidance:
         instruction_blocks.append(finish_guidance)
         print(
@@ -7212,21 +7212,17 @@ def _sanitize_deepseek_body(body: dict[str, Any]) -> dict[str, Any]:
             f"(items={len(input_items)} tool_calls={deepseek_stats['tool_call_count']})",
             flush=True,
         )
-    # Hard stop: if too many tool calls have already been made without an edit,
-    # remove all tools so DeepSeek is forced to produce a text answer.
-    if deepseek_stats.get("tool_call_count", 0) >= 40 and deepseek_stats.get("edit_attempts", 0) == 0:
+    # Distinct read-only checks are not a loop. Polling an existing command is exempt.
+    calls = [(i.get("name"), i.get("arguments", i.get("input"))) for i in task_items
+             if isinstance(i, dict) and i.get("type") in ("function_call", "custom_tool_call")]
+    repeated = (len(calls) >= 5 and calls[-1][0] not in (None, "write_stdin")
+                and all(call == calls[-1] for call in calls[-5:]))
+    if repeated or (_deepseek_edit_task(latest_user_text) and deepseek_stats["tool_call_count"] >= 40
+                    and deepseek_stats["edit_attempts"] == 0):
         sanitized.pop("tools", None)
-        sanitized["instructions"] = (
-            sanitized.get("instructions", "")
-            + "\n\nCRITICAL: You have already made 40+ tool calls without any file edits. "
-            "Tools are now disabled. You MUST give a final text answer immediately: "
-            "state the exact file path, line numbers, and the minimal patch. Do not call any tools."
-        )
-        print(
-            f"[shim] DeepSeek tools REMOVED — tool_calls={deepseek_stats['tool_call_count']} "
-            "exceeds hard limit, forcing text response",
-            flush=True,
-        )
+        sanitized.pop("tool_choice", None)
+        instruction_blocks.append("Tools paused. Report verified progress, remaining work and the blocker. Never claim completion without evidence.")
+        sanitized["instructions"] = "\n\n".join(instruction_blocks)
         return sanitized
 
     force_execution_tools = _deepseek_should_force_execution_tools(deepseek_stats, latest_user_text)

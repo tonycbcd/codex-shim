@@ -122,7 +122,7 @@ def test_deepseek_keeps_session_index_within_limit(monkeypatch, tmp_path: Path):
     assert sessions_file.read_text() == original
 
 
-@pytest.mark.parametrize('ending', ['eof', 'done', 'error', 'broken', 'response.failed', 'response.completed'])
+@pytest.mark.parametrize('ending', ['eof', 'done', 'error', 'broken', 'empty', 'response.failed', 'response.completed'])
 async def test_deepseek_sse_has_one_terminal_event(monkeypatch, tmp_path, ending):
     import json
     from aiohttp import ClientSession, web
@@ -136,6 +136,11 @@ async def test_deepseek_sse_has_one_terminal_event(monkeypatch, tmp_path, ending
             wire += 'data: {bad\n\n'
         elif ending != 'eof':
             payload = {'type': ending, 'response': {'id': 'resp_test', 'output': []}}
+            if ending == 'empty':
+                payload['type'] = 'response.completed'
+            elif ending == 'response.completed':
+                payload['response']['output'] = [{'type': 'message', 'role': 'assistant',
+                                                  'content': [{'type': 'output_text', 'text': 'ok'}]}]
             if ending == 'response.failed':
                 payload['response']['error'] = {'code': 'deepseek_web_auth', 'message': 'login'}
             wire += 'data: ' + json.dumps(payload) + '\n\ndata: [DONE]\n\n'
@@ -237,7 +242,7 @@ async def test_deepseek_http_errors_are_sanitized(monkeypatch, tmp_path, code):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('exit_code', [77, 78, 79])
+@pytest.mark.parametrize('exit_code', [77, 78, 79, 80, 81])
 async def test_deepseek_startup_block_prevents_respawn(tmp_path, monkeypatch, exit_code):
     from unittest.mock import AsyncMock
     shim = ShimServer(tmp_path / 'settings.json')
@@ -250,7 +255,145 @@ async def test_deepseek_startup_block_prevents_respawn(tmp_path, monkeypatch, ex
     spawn = AsyncMock(return_value=type('Exited', (), {'returncode': exit_code})())
     monkeypatch.setattr(server.asyncio, 'create_subprocess_exec', spawn)
     for _ in range(2):
-        with pytest.raises(server.web.HTTPForbidden):
+        with pytest.raises(server.web.HTTPServiceUnavailable if exit_code >= 80 else server.web.HTTPForbidden):
             await shim._acquire_deepseek_service()
     spawn.assert_awaited_once()
     assert shim._deepseek_users == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', ['busy', 'offline'])
+async def test_browser_circuit_recovers_only_after_probe(tmp_path, monkeypatch, state):
+    from unittest.mock import AsyncMock
+    shim = ShimServer(tmp_path / 'settings.json')
+    start = AsyncMock()
+    monkeypatch.setattr(shim, '_start_deepseek_service', start)
+    shim._ds.observe(state)
+    for _ in range(3):
+        with pytest.raises(server.web.HTTPServiceUnavailable) as err:
+            await shim._acquire_deepseek_service()
+        assert err.value.headers['Retry-After'] == '300'
+    start.assert_not_awaited()
+    assert shim._ds.browser == state and shim._ds.login == 'unknown'
+    shim._ds.observe('present')
+    await shim._acquire_deepseek_service()
+    start.assert_awaited_once()
+    await shim._release_deepseek_service()
+    await shim._cleanup(None)
+
+
+def test_deepseek_readonly_turns_and_loop_protection():
+    import json
+    def turn(i):
+        return {'type': 'function_call', 'name': 'exec_command', 'call_id': str(i),
+                'arguments': json.dumps({'cmd': f'cat file{i}'})}
+    items = [{'role': 'user', 'content': '只读巡检，不要修改'}]
+    body = {'input': items, 'tools': [{'type': 'function', 'name': 'exec_command'}],
+            'tool_choice': 'auto'}
+    for i in range(45):
+        items += [turn(i), {'type': 'function_call_output', 'call_id': str(i), 'output': 'ok'}]
+    clean = server._sanitize_deepseek_body(body)
+    assert clean['tools'] and 'execution lock' not in clean['instructions']
+    assert server.DEEPSEEK_FINISHING_RULES not in clean['instructions']
+    items += [turn(44)] * 4
+    clean = server._sanitize_deepseek_body(body)
+    assert 'tools' not in clean and 'tool_choice' not in clean
+    items.append({'role': 'user', 'content': '修复问题'})
+    assert server._sanitize_deepseek_body(body)['tools']
+
+
+@pytest.mark.parametrize('output', [[], [{'type': 'reasoning'}],
+    [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '[deepseek-flash] '}]}],
+    [{'type': 'function_call', 'name': 'test', 'arguments': '{broken'}]])
+@pytest.mark.asyncio
+async def test_deepseek_empty_non_stream_rejected(tmp_path, monkeypatch, output):
+    from aiohttp import ClientSession, web
+    from aiohttp.test_utils import TestServer
+    shim = ShimServer(tmp_path / 'settings.json')
+    async def empty(request):
+        return web.json_response({'status': 'completed', 'output': output})
+    app = web.Application()
+    app.router.add_post('/v1/responses', empty)
+    async with TestServer(app) as origin, ClientSession() as session:
+        monkeypatch.setattr(server, 'DEEPSEEK_API_BASE', str(origin.make_url('')).rstrip('/'))
+        with pytest.raises(web.HTTPBadGateway) as error:
+            await shim._deepseek_codeproxy_responses(None, {'input': 'test', 'stream': False}, session, api_key='fixture')
+        assert error.value.text == server.ds.EMPTY_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_deepseek_manual_recheck_is_guarded(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+    from aiohttp.test_utils import TestServer, TestClient
+    shim = ShimServer(tmp_path / 'settings.json')
+    probe = AsyncMock(return_value='present')
+    monkeypatch.setattr(server.ds, 'probe_firefox', probe)
+    monkeypatch.setattr(server, '_get_deepseek_api_key', lambda: 'fixture')
+    shim._ds.trip(server.ds.AUTH)
+    shim._ds.observe('present')
+    assert shim._ds.block == server.ds.AUTH
+    async with TestClient(TestServer(shim.app())) as client:
+        path = '/api/deepseek/recheck'
+        headers = {'Authorization': 'Bearer fixture'}
+        assert (await client.post(path)).status == 403
+        shim._deepseek_users = 1
+        assert (await client.post(path, headers=headers)).status == 409
+        shim._deepseek_users = 0
+        result = await client.post(path, headers=headers)
+        assert result.status == 200 and (await result.json())['blocked'] is None
+        shim._ds.trip(server.ds.RESTRICTED)
+        assert (await client.post(path, headers=headers)).status == 403
+        probe.assert_awaited_once()
+
+
+def test_deepseek_stream_preserves_spaces_and_code_indent():
+    parts = ['hello', ' ', 'world', '\n    ', 'example']
+    events = [server._sanitize_deepseek_codeproxy_event({'type': 'response.output_text.delta', 'delta': x})
+              for x in parts]
+    assert ''.join(event['delta'] for event in events) == ''.join(parts)
+
+
+@pytest.mark.asyncio
+async def test_deepseek_cancel_releases_session_without_retry(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    shim = ShimServer(tmp_path / 'settings.json')
+    started = asyncio.Event()
+    sessions = []
+    async def running(request, body, session, path):
+        sessions.append(session)
+        started.set()
+        await asyncio.Future()
+    monkeypatch.setattr(server, '_get_deepseek_api_key', lambda: 'fixture')
+    monkeypatch.setattr(shim, '_start_deepseek_service', AsyncMock())
+    monkeypatch.setattr(shim, '_deepseek_passthrough_running', running)
+    task = asyncio.create_task(shim._deepseek_passthrough(None, {}))
+    await asyncio.wait_for(started.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(sessions) == 1 and sessions[0].closed and shim._deepseek_users == 0
+    await shim._cleanup(None)
+
+
+@pytest.mark.asyncio
+async def test_deepseek_stalled_stream_gets_one_timeout(tmp_path, monkeypatch):
+    from aiohttp import ClientSession, ClientTimeout, web
+    from aiohttp.test_utils import TestClient, TestServer
+    shim = ShimServer(tmp_path / 'settings.json')
+    async def stall(request):
+        response = web.StreamResponse(headers={'Content-Type': 'text/event-stream'})
+        await response.prepare(request)
+        await response.write(b'data: {"type":"response.created","response":{"id":"resp_x"}}\n\n')
+        await asyncio.sleep(.2)
+        return response
+    async def proxy(request):
+        async with ClientSession(timeout=ClientTimeout(sock_read=.05)) as session:
+            return await shim._deepseek_codeproxy_responses(request, {'input': 'test'}, session, api_key='fixture')
+    upstream, local = web.Application(), web.Application()
+    upstream.router.add_post('/v1/responses', stall)
+    local.router.add_post('/', proxy)
+    async with TestServer(upstream) as origin, TestClient(TestServer(local)) as client:
+        monkeypatch.setattr(server, 'DEEPSEEK_API_BASE', str(origin.make_url('')).rstrip('/'))
+        text = await (await client.post('/')).text()
+        assert 'deepseek_web_timeout' in text and 'response.completed' not in text
+        assert text.count('[DONE]') == 1 and 'resp_x' in text

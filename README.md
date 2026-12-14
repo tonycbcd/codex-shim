@@ -95,7 +95,10 @@ from the repository root, without putting it in command arguments:
 `last_checked` is Unix time. `present` is local evidence only. If BiDi is busy
 or unavailable, check the loopback listener and other controllers, not the
 password. An auth failure requires observing absence followed by presence; if
-both happened between probes, verify login manually before restarting the shim.
+both happened between probes, confirm the login manually, then use the same
+local authorization header to `POST /api/deepseek/recheck`. This only probes
+an idle browser. Verify `blocked` is null in the returned snapshot; it cannot
+clear an account restriction. The probe never sends a model request.
 An explicit suspension persists across restarts. Only after official resolution,
 stop the shim, remove `.deepseek-web-data/account-restricted` and restart it.
 

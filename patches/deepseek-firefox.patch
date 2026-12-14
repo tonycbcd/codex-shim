@@ -23,13 +23,26 @@
      const client = new DeepSeekClient(config, login, sessions, logger);
      return { config, logger, client };
  }
-@@ -34,25 +33,36 @@
+@@ -34,25 +33,43 @@
  async function start() {
      const { config, logger, client } = await buildRuntime();
      const apiKey = loadApiKey(config.apiKeyFile);
 -    await client.initialize();
+-    const server = createServer({ client, apiKeys: apiKey.keys, debug: config.debug });
+-    await listen(server, config.port, config.host);
++    let server;
++    const shutdown = async () => {
++        server?.close();
++        await client.login.close();
++        process.exit(0);
++    };
++    process.once('SIGINT', shutdown);
++    process.once('SIGTERM', shutdown);
 +    try { await client.initialize(); }
 +    catch (error) {
++        await client.login.close();
++        if (error?.message === 'Firefox BiDi: session not created') process.exit(80);
++        if (/^Firefox (unavailable|disconnected|connection timeout)/.test(error?.message)) process.exit(81);
 +        if (error?.message === "DEEPSEEK_WEB_ACCOUNT_RESTRICTED") {
 +            console.error("DeepSeek Web: account restricted");
 +            process.exit(79);
@@ -38,20 +51,21 @@
 +        console.error("DeepSeek Web: open chat.deepseek.com in Firefox");
 +        process.exit(78);
 +    }
-     const server = createServer({ client, apiKeys: apiKey.keys, debug: config.debug });
-     await listen(server, config.port, config.host);
++    server = createServer({ client, apiKeys: apiKey.keys, debug: config.debug });
++    try { await listen(server, config.port, config.host); }
++    catch (error) { await client.login.close(); throw error; }
      logger.info(`deepseek-web-api 已启动：http://${config.host}:${config.port}`);
      logger.info("路由：POST /v1/responses、POST /v1/chat/completions、GET /v1/models、GET /health");
      logger.info("API key", { count: apiKey.keys.length, file: config.apiKeyFile, source: apiKey.source });
 -    logger.info("Chrome CDP", { endpoint: config.cdpEndpoint });
-+    logger.info("DeepSeek Web: Firefox BiDi");
-     const shutdown = (signal) => {
-         logger.info(`收到 ${signal}，正在停止服务`);
+-    const shutdown = (signal) => {
+-        logger.info(`收到 ${signal}，正在停止服务`);
 -        server.close(() => process.exit(0));
-+        server.close(async () => { await client.login.close(); process.exit(0); });
-     };
-     process.once("SIGINT", () => shutdown("SIGINT"));
-     process.once("SIGTERM", () => shutdown("SIGTERM"));
+-    };
+-    process.once("SIGINT", () => shutdown("SIGINT"));
+-    process.once("SIGTERM", () => shutdown("SIGTERM"));
++    logger.info("DeepSeek Web: Firefox BiDi");
++
  }
 -/** Ensure browser authentication and exit after refreshing data/auth.json. */
 +/** Check Firefox without persisting its credentials. */
@@ -78,17 +92,69 @@
    const record = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
    let token = fallbackToken;
    const rawToken = localStorage.getItem("userToken");
-@@ -80,7 +80,8 @@
+@@ -24,6 +24,7 @@
+   };
+
+   const challengeResponse = await fetch("/api/v0/chat/create_pow_challenge", {
++    signal: globalThis.requestAbort?.signal,
+     method: "POST",
+     headers: authHeaders,
+     body: JSON.stringify({ target_path: targetPath }),
+@@ -44,27 +45,25 @@
+     throw new Error("pow challenge failed: " + JSON.stringify(challengeBody));
+   }
+
+-  const workerResponse = await fetch(powWorkerUrl);
++  const workerResponse = await fetch(powWorkerUrl, {signal: globalThis.requestAbort?.signal});
+   if (!workerResponse.ok) throw new Error("pow worker fetch failed: " + workerResponse.status);
+   const workerSource = await workerResponse.text();
+   const workerUrl = URL.createObjectURL(new Blob([workerSource], { type: "application/javascript" }));
++  const signal = globalThis.requestAbort?.signal;
++  let worker, timeout, abort;
+   const answer = await new Promise((resolve, reject) => {
+-    const worker = new Worker(workerUrl);
+-    const timeout = setTimeout(() => {
+-      worker.terminate();
+-      reject(new Error("pow timeout"));
+-    }, 120000);
++    signal?.throwIfAborted();
++    worker = new Worker(workerUrl);
++    abort = () => reject(new Error("request cancelled"));
++    signal?.addEventListener("abort", abort, {once: true});
++    timeout = setTimeout(() => reject(new Error("pow timeout")), 120000);
+     worker.onmessage = (event) => {
+-      clearTimeout(timeout);
+-      worker.terminate();
+       const message = record(event.data) ? event.data : null;
+       const value = message && record(message.answer) ? message.answer : null;
+       if (message && message.type === "pow-answer" && value) resolve(value);
+       else reject(new Error("pow failed: " + JSON.stringify(event.data)));
+     };
+     worker.onerror = (event) => {
+-      clearTimeout(timeout);
+-      worker.terminate();
+       reject(new Error(event.message || "pow worker error"));
+     };
+     worker.postMessage({
+@@ -78,9 +77,15 @@
+         expireAt: challenge.expire_at,
+       },
      });
-   }).finally(() => URL.revokeObjectURL(workerUrl));
- 
+-  }).finally(() => URL.revokeObjectURL(workerUrl));
++  }).finally(() => {
++    clearTimeout(timeout);
++    if (abort) signal?.removeEventListener("abort", abort);
++    worker?.terminate();
++    URL.revokeObjectURL(workerUrl);
++  });
+
 -  const encoded = new TextEncoder().encode(JSON.stringify({
 +  // Avoid iterating a page-owned TypedArray across Firefox sandbox Xrays.
 +  const encoded = encodeURIComponent(JSON.stringify({
      algorithm: answer.algorithm,
      challenge: answer.challenge,
      salt: answer.salt,
-@@ -88,8 +89,7 @@
+@@ -88,13 +93,13 @@
      signature: answer.signature,
      target_path: targetPath,
    }));
@@ -96,11 +162,33 @@
 -  for (const byte of encoded) binary += String.fromCharCode(byte);
 +  const binary = encoded.replace(/%([0-9A-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
    const powHeader = btoa(binary);
- 
+
    let resolvedSessionId = sessionId;
+   if (!reuseSession || !resolvedSessionId) {
+     const sessionResponse = await fetch("/api/v0/chat_session/create", {
++      signal: globalThis.requestAbort?.signal,
+       method: "POST",
+       headers: authHeaders,
+       body: JSON.stringify({}),
 --- a/vendor/deepseek-web-api/dist/deepseek/client.js
 +++ b/vendor/deepseek-web-api/dist/deepseek/client.js
-@@ -298,32 +298,33 @@
+@@ -258,7 +258,6 @@
+         attempt.diagnostics.outputPreview = (attempt.responseText ?? "").slice(0, 4000);
+         attempt.diagnostics.outputTail = (attempt.responseText ?? "").slice(-4000);
+         this.logger.warn("DeepSeek claimed a code change without verified write evidence in the current task", {
+-            sessionId: run.sessionId,
+             retry: run.retry,
+             mutationSeen: hasMutationEvidence(taskTurns, run.toolDefinitions),
+         });
+@@ -280,6 +279,7 @@
+     }
+     /** Resolve trusted request options and preserve the last good parent across an empty retry. */
+     async prepareExclusive(body, retryFrom) {
++        body.cancelSignal?.throwIfAborted();
+         const { modelType, publicModel } = resolveModel(body);
+         const thinking = retryFrom ? false : resolveThinking(body);
+         const search = resolveSearch(body, modelType);
+@@ -298,37 +298,36 @@
              : built?.prompt.trim() ?? "";
          if (!prompt)
              throw new HttpError(400, "empty input");
@@ -116,7 +204,7 @@
              reuseSession: retryFrom ? false : reusedSession,
 +        };
 +        const firefox = this.login.openFirefoxStream;
-+        const prepared = firefox ? await this.login.prepare(options) : await prepareCompletion({
++        const prepared = firefox ? await this.login.prepare(options, body.cancelSignal) : await prepareCompletion({
 +            ...options, fallbackToken: (await this.login.dumpCurrent()).token, page: await this.login.page(),
          });
          const parentMessageId = retryFrom
@@ -143,4 +231,39 @@
 +            });
          const retry = retryFrom ? retryFrom.retry + 1 : 0;
          this.logger.debug("DeepSeek completion prepared", {
-             sessionId: prepared.sessionId,
+-            sessionId: prepared.sessionId,
+             reused: reusedSession,
+-            parentMessageId,
+             promptChars: prompt.length,
+             retry,
+             modelType,
+@@ -385,9 +384,7 @@
+     }
+     logFields(run, diagnostics) {
+         const fields = {
+-            sessionId: run.sessionId,
+             reused: run.reusedSession,
+-            parentMessageId: run.parentMessageId,
+             promptChars: run.prompt.length,
+             reasoningChars: diagnostics.reasoningChars,
+             outputChars: diagnostics.outputChars,
+@@ -395,19 +392,12 @@
+             emptyUpstream: diagnostics.emptyUpstream,
+             retry: run.retry,
+         };
+-        if (diagnostics.recoverableEmpty) {
+-            fields.outputPreview = diagnostics.outputPreview ?? "";
+-            fields.outputTail = diagnostics.outputTail ?? "";
+-            fields.reasoningPreview = diagnostics.reasoningPreview ?? "";
+-        }
+         return fields;
+     }
+     remember(run, responseMessageId, responseText) {
+         const canonical = canonicalAssistantText(responseText);
+         if (!canonical.trim()) {
+             this.logger.warn("Skipping empty assistant response", {
+-                sessionId: run.sessionId,
+-                responseMessageId,
+                 retry: run.retry,
+             });
+             return;

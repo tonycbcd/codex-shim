@@ -1687,3 +1687,78 @@ def test_firefox_restricted_notice_aborts_before_network():
         assert.equal(requests,0);
     ''')
     assert result.returncode == 0, result.stderr
+
+
+def test_bidi_shutdown_ownership_and_redaction():
+    result = run_node(r'''
+        import assert from 'node:assert/strict';
+        import {FirefoxWeb} from './scripts/deepseek-firefox.mjs';
+        import {DeepSeekClient} from './vendor/deepseek-web-api/dist/deepseek/client.js';
+        import {responsesErrorEvent} from './vendor/deepseek-web-api/dist/api/responses.js';
+        for (const owned of [true,false]) {
+            const f = new FirefoxWeb(), events = [];
+            let ready;
+            f.opening = new Promise(resolve=>{ready=resolve});
+            f.ws = {close(){events.push('close')}};
+            f.rpc = async m=>events.push(m);
+            const closing = f.close();
+            f.connected = owned;
+            ready();
+            await Promise.all([closing, f.close()]);
+            assert.deepEqual(events,owned?['session.end','close']:['close']);
+        }
+        for (const [msg,code] of [['Firefox unavailable','deepseek_browser_offline'],
+            ['Firefox BiDi: session not created','deepseek_browser_busy'],
+            ['DeepSeek Web stream ended before close','deepseek_web_interrupted']]) {
+            const error=responsesErrorEvent(Error(msg+' private')).response.error;
+            assert.equal(error.code,code);
+            assert.ok(!JSON.stringify(error).includes('private'));
+        }
+        const fields = DeepSeekClient.prototype.logFields({prompt:'private',sessionId:'private'},
+            {recoverableEmpty:true,outputPreview:'private',outputTail:'private',reasoningPreview:'private'});
+        assert.ok(!JSON.stringify(fields).includes('private'));
+    ''')
+    assert result.returncode == 0, result.stderr
+
+
+def test_deepseek_plain_reasoning_is_not_an_answer():
+    result = run_node(r'''
+        import assert from 'node:assert/strict';
+        import {streamPlainChat} from './vendor/deepseek-web-api/dist/deepseek/chatStream.js';
+        for (const valid of [false,true]) {
+            const fragments=[{type:'THINK',content:'private'}];
+            if (valid) fragments.push({type:'RESPONSE',content:'answer'});
+            const upstream=new Response('data: '+JSON.stringify({v:{response:{fragments}}})+'\n\nevent: close\ndata: {}\n\n');
+            const emitted=[];
+            const run=streamPlainChat({upstream}, event=>emitted.push(event.choices[0]));
+            if (!valid) {
+                await assert.rejects(run,/empty response/);
+                assert.deepEqual(emitted,[]);
+            } else {
+                assert.equal((await run).finalText,'answer');
+                assert.equal(emitted.map(e=>e.delta.content).join(''),'answer');
+            }
+        }
+    ''')
+    assert result.returncode == 0, result.stderr
+
+
+def test_deepseek_disconnect_cancels_only_its_producer():
+    result = run_node(r'''
+        import assert from 'node:assert/strict';
+        import {EventEmitter} from 'node:events';
+        import {handleResponses} from './vendor/deepseek-web-api/dist/api/responses.js';
+        const response = new EventEmitter();
+        let aborted=false;
+        const client={async streamChat(body){
+            assert.ok(body.cancelSignal);
+            response.destroyed=true;
+            response.emit('close');
+            aborted=body.cancelSignal.aborted;
+            body.cancelSignal.throwIfAborted();
+        }};
+        await handleResponses(response,{model:'deepseek-flash',input:'test',stream:true},client);
+        assert.ok(aborted);
+        assert.equal(response.listenerCount('close'),0);
+    ''')
+    assert result.returncode == 0, result.stderr

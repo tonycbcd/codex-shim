@@ -305,11 +305,13 @@ function sourceEventAdapter(model) {
     };
 }
 
-function deepSeekChatFetch(client) {
+function deepSeekChatFetch(client, signal) {
     return async (_input, init = {}) => {
         const chatRequest = JSON.parse(String(init.body ?? "{}"));
         // Web exposes Flash (default) vs Pro (expert), not a dated snapshot selector.
         if (chatRequest.model === WEB_FLASH) chatRequest.model = "flash";
+        // Internal only: never serialize an AbortSignal into model input.
+        Object.defineProperty(chatRequest, 'cancelSignal', {value: signal});
         chatRequest.stream = true;
         chatRequest.stream_options = {
             ...(chatRequest.stream_options ?? {}),
@@ -345,7 +347,7 @@ function deepSeekChatFetch(client) {
     };
 }
 
-export async function* streamCodeproxyResponses(body, client) {
+export async function* streamCodeproxyResponses(body, client, signal) {
     const normalized = normalizeCodexRequest(body);
     const requestBody = normalized.request;
     const adaptNativeEvent = nativeEventAdapter(normalized.nativeTypes);
@@ -355,8 +357,8 @@ export async function* streamCodeproxyResponses(body, client) {
         upstreamFormat: "openai-chat",
         model: requestBody.model,
         dropImages: true,
-        fetch: deepSeekChatFetch(client),
-        timeoutMs: 120_000,
+        fetch: deepSeekChatFetch(client, signal),
+        timeoutMs: 150_000,
     });
     const response = await responsesFetch("https://codex-shim.invalid/v1/responses", {
         method: "POST",
@@ -380,9 +382,9 @@ export async function* streamCodeproxyResponses(body, client) {
 }
 
 /** Accumulate the canonical response.completed payload for non-stream calls. */
-export async function completeCodeproxyResponses(body, client) {
+export async function completeCodeproxyResponses(body, client, signal) {
     let completed;
-    for await (const event of streamCodeproxyResponses(body, client)) {
+    for await (const event of streamCodeproxyResponses(body, client, signal)) {
         if (event?.type === "response.completed" && event.response) {
             completed = event.response;
         }

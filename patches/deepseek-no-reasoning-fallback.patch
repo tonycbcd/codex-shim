@@ -1,0 +1,31 @@
+--- a/vendor/deepseek-web-api/dist/deepseek/chatStream.js
++++ b/vendor/deepseek-web-api/dist/deepseek/chatStream.js
+@@ -42,16 +42,15 @@
+         }
+         else if (update.type === "output" && update.delta) {
+             responseText += update.delta;
+-            if (!reasoningSent && reasoningText) {
++            if (!reasoningSent && reasoningText && responseText.trim()) {
+                 writeDelta({ reasoning_content: reasoningText });
+                 reasoningSent = true;
+             }
+             writeDelta({ content: update.delta });
+         }
+     }
+-    const finalText = responseText.trim() ? responseText : reasoningText;
+-    if (!responseText.trim() && reasoningText)
+-        writeDelta({ content: reasoningText });
++    if (!responseText.trim()) throw new Error("DeepSeek Web empty response");
++    const finalText = responseText;
+     emit(finalChunk(run, created, "stop", completionId));
+     return {
+         responseMessageId,
+@@ -62,7 +61,7 @@
+             toolCallCount: 0,
+             emptyUpstream: !reasoningText.trim() && !responseText.trim(),
+             recoverableEmpty: false,
+-            promotedReasoning: !responseText.trim() && Boolean(reasoningText.trim()),
++            promotedReasoning: false,
+         },
+     };
+ }
