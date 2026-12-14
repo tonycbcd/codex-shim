@@ -665,6 +665,7 @@ class ShimServer(DeepSeekMonitor):
        self._grok_process: asyncio.subprocess.Process | None = None
        self._grok_log_handle: Any | None = None
        self._session_platforms: dict[str, str] = {}
+       self._ds_proxy_ip = None
        self._session_costs: dict[str, dict[str, Any]] = {}
 
     async def _select_ready_platform(self, request, explicit_platform, body):
@@ -673,6 +674,11 @@ class ShimServer(DeepSeekMonitor):
         if platform in DEEPSEEK_ROUTES and self._ds_transport:
             self._ds.check()
             if isinstance(self._ds_transport, OfficialResponses):
+                # Trust the TCP peer only, never client-supplied forwarding headers.
+                if request.remote not in ("127.0.0.1", "::1") and not (
+                    self._ds_proxy_ip and request.remote == self._ds_proxy_ip
+                ):
+                    raise web.HTTPForbidden(text="DeepSeek API requires a trusted proxy")
                 if not await self._ds_transport.ready(_official_model(platform)):
                     raise web.HTTPServiceUnavailable(text="DeepSeek API model or authentication unavailable")
             elif not await self._ds_transport.ready():
@@ -9368,11 +9374,18 @@ def main(argv: list[str] | None = None) -> None:
                                           DEEPSEEK_API_KEY_FILE.parent)
     if transport and (not _deepseek_available() or URL(transport.origin).port == args.port):
         parser.error("A separate local adapter port and local status key are required")
+    proxy_ip = None
     if key_path := os.environ.get("SHIM_DS_API_KEY_FILE"):
-        if transport or args.host != "127.0.0.1":
-            parser.error("DeepSeek API requires loopback and no local adapter")
+        if proxy := os.environ.get("SHIM_DS_TRUSTED_PROXY_IP"):
+            addr = ipaddress.ip_address(proxy)
+            if not addr.is_private or addr.is_unspecified or addr.is_multicast:
+                parser.error("DeepSeek requires a private proxy address")
+            proxy_ip = str(addr)
+        if transport or (args.host != "127.0.0.1" and not proxy_ip):
+            parser.error("DeepSeek API requires loopback or a trusted proxy and no local adapter")
         transport = OfficialResponses(Path(key_path))
     shim = ShimServer(args.settings, host=args.host, responses_transport=transport)
+    shim._ds_proxy_ip = proxy_ip
     app = shim.app()
     home = os.environ.get("SHIM_DS_FIREFOX_HOME", "/config/.local/share/codex-shim-v2")
     if not isinstance(transport, OfficialResponses):

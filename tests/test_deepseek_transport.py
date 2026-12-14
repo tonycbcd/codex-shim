@@ -174,3 +174,18 @@ async def test_official_native_response(tmp_path, monkeypatch, prefix, model):
         r = await client.post('/v1/responses', json=body)
         assert r.status == 402 and 'DeepSeek API' in await r.text()
         assert not shim._ds.block
+
+@pytest.mark.asyncio
+async def test_paid_proxy_checks_peer_before_catalog(tmp_path, monkeypatch):
+    api = OfficialResponses(tmp_path / 'unused')
+    ready = AsyncMock(return_value=True)
+    monkeypatch.setattr(OfficialResponses, 'ready', ready)
+    shim = server.ShimServer(tmp_path / 'settings', responses_transport=api)
+    shim._ds_proxy_ip = '172.17.0.1'
+    req = Mock(remote='172.17.0.9', headers={'X-Forwarded-For': shim._ds_proxy_ip})
+    with pytest.raises(web.HTTPForbidden):
+        await shim._select_ready_platform(req, 'deepseek-flash', {})
+    ready.assert_not_called()
+    req.remote = shim._ds_proxy_ip
+    assert await shim._select_ready_platform(req, 'deepseek-flash', {}) == 'deepseek-flash'
+    ready.assert_awaited_once_with('deepseek-flash')

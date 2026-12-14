@@ -101,7 +101,10 @@ The legacy BiDi adapter code below is not an active V2 CLI transport.
 Set `SHIM_DS_API_KEY_FILE` to an owner-only regular file (0600) containing the
 raw API key and run with `--host 127.0.0.1`. Do not set `SHIM_DS_RESPONSES_PORT`.
 Only expose this listener behind a trusted authenticated proxy. Local users can
-otherwise spend API credit. The shim reads the key per request, checks `/models`
+otherwise spend API credit. For a non-loopback bind, set `SHIM_DS_TRUSTED_PROXY_IP`
+to the private TCP peer of the authenticated reverse proxy. This trusts every
+request from that IP; do not use shared NAT or a published port that rewrites
+untrusted clients to that address. Forwarding headers are ignored. The shim reads the key per request, checks `/models`
 and sends native Responses requests to `https://api.deepseek.com/responses`.
 `[deepseek]`, `[deepseek-flash]` and `[deepseek-v4.1-flash]` use `deepseek-flash`;
 `[deepseek-pro]` uses `deepseek-v4-pro`. No Firefox or Web session is used.
