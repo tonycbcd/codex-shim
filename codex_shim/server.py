@@ -33,6 +33,7 @@ from . import router as router_module
 from . import deepseek_status as ds
 from .firefox_runtime import FirefoxHeartbeat, configure_heartbeat_log
 from .deepseek_monitor import DeepSeekMonitor
+from .deepseek_tools import CodexTools
 from .deepseek_transport import LocalResponses, OfficialResponses
 from yarl import URL
 from .hostguard import build_allowed_hosts, host_guard_middleware
@@ -4411,7 +4412,14 @@ class ShimServer(DeepSeekMonitor):
         official = isinstance(self._ds_transport, OfficialResponses)
         ds_model = _official_model(platform) if official else DEEPSEEK_ROUTES[platform]
         source_tag = f"[{platform}]"
-        forwarded_body = dict(body) if official else _sanitize_deepseek_body(body)
+        if official:
+            bridge = CodexTools()
+            try:
+                forwarded_body = bridge.prepare(body)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                raise web.HTTPBadRequest(text="Invalid or conflicting Codex tools") from None
+        else:
+            forwarded_body = _sanitize_deepseek_body(body)
         forwarded_body["model"] = ds_model
         forwarded_body["stream"] = body.get("stream", True)
 
@@ -4459,7 +4467,10 @@ class ShimServer(DeepSeekMonitor):
             finally:
                 upstream.close()
             if official:
-                return web.json_response(payload)
+                try:
+                    return web.json_response(bridge.response(payload))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    raise web.HTTPBadGateway(text="Invalid DeepSeek tool response") from None
             event = _sanitize_deepseek_completed_payload(
                 {"type": "response.completed", "response": payload}, source_tag)
             if event["type"] != "response.completed":
@@ -4493,6 +4504,12 @@ class ShimServer(DeepSeekMonitor):
                     break
                 kind = payload.get("type")
                 if official:
+                    try:
+                        payload = bridge.event(payload)
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        break
+                    if payload is None:
+                        continue
                     if isinstance(payload.get("response"), dict):
                         response_id = payload["response"].get("id") or response_id
                     await _write_sse(downstream, payload)
