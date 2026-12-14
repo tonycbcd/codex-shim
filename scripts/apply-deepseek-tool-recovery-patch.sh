@@ -53,3 +53,18 @@ apply_patch_once \
   patches/deepseek-mismatched-command-tool.patch \
   "function normalizeMismatchedCommandTags" \
   vendor/deepseek-web-api/dist/deepseek/toolCalls.js
+apply_patch_once \
+  patches/deepseek-web-turn-completion.patch \
+  'task incomplete.' \
+  vendor/deepseek-web-api/dist/deepseek/client.js
+git apply --reverse --check patches/deepseek-web-turn-completion.patch
+apply_patch_once \
+  patches/deepseek-web-expired-auth.patch \
+  'DEEPSEEK_WEB_AUTH_EXPIRED' \
+  vendor/deepseek-web-api/dist/browser/login.js
+git apply --reverse --check patches/deepseek-web-expired-auth.patch
+apply_patch_once \
+  patches/deepseek-firefox.patch \
+  'new FirefoxWeb()' \
+  vendor/deepseek-web-api/dist/index.js
+git apply --reverse --check patches/deepseek-firefox.patch

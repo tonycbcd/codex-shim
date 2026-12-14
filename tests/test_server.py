@@ -725,6 +725,8 @@ def test_claude_prefix_aliases_switch_back_to_claude(prefix):
         ("chatgpt-6", "chatgpt-6"),
         ("deepseek", "deepseek"),
         ("deepseek-pro", "deepseek-pro"),
+        ("DeepSeek-V4.1-Flash", "deepseek-flash"),
+        ("deepseek-flash", "deepseek-flash"),
     ],
 )
 def test_requested_wechat_prefixes_are_supported(prefix, expected):
@@ -1474,7 +1476,14 @@ new line
     await upstream_client.close()
 
 
-async def test_responses_first_platform_deepseek_pro_selects_pro(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("selection", "expected_model"), [
+    ({"first_platform": "deepseek-pro", "input": "hi"}, "deepseek-v4-pro"),
+    ({"input": "[deepseek-flash] hi"}, "deepseek-flash"),
+    ({"first_platform": "deepseek-flash", "input": "hi"}, "deepseek-flash"),
+    ({"input": "[deepseek-v4.1-flash] hi"}, "deepseek-flash"),
+])
+async def test_responses_selects_deepseek_route(monkeypatch, tmp_path, selection, expected_model):
+    monkeypatch.setattr(server_module, "_deepseek_available", lambda: True)
     captured = {}
 
     async def deepseek_passthrough(self, request, body, path):
@@ -1492,19 +1501,50 @@ async def test_responses_first_platform_deepseek_pro_selects_pro(monkeypatch, tm
         "/v1/responses",
         json={
             "model": "gpt-5.4",
-            "input": "hi",
-            "first_platform": "deepseek-pro",
+            **selection,
         },
     )
 
     assert resp.status == 200
-    assert captured["body"]["model"] == "deepseek-v4-pro"
+    assert captured["body"]["model"] == expected_model
+    assert captured["body"]["input"] == "hi"
     assert captured["path"] == "/v1/responses"
     await shim_client.close()
 
 
+async def test_deepseek_flash_compact_and_followup_stay_on_web(monkeypatch, tmp_path):
+    async def web_only(self, request, body, path):
+        assert path == "/v1/responses"
+        assert body["model"] == "deepseek-flash"
+        assert body["stream"] is False
+        return web.json_response({"output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "web summary"}
+        ]}]})
+
+    async def no_router(*args):
+        pytest.fail("DeepSeek Web must not invoke the automatic router")
+
+    monkeypatch.setattr(server_module, "_deepseek_available", lambda: True)
+    monkeypatch.setattr(ShimServer, "_deepseek_passthrough", web_only)
+    monkeypatch.setattr(ShimServer, "_maybe_apply_auto_router", no_router)
+    settings = tmp_path / "settings.json"
+    settings.write_text('{"customModels": []}')
+    async with TestClient(TestServer(ShimServer(settings).app())) as client:
+        for suffix, prompt in [("", "[deepseek-flash] hi"), ("/compact", "hi"), ("", "continue")]:
+            response = await client.post(
+                "/v1/responses" + suffix, headers={"session_id": "web-only"},
+                json={"input": prompt, "model": "gpt-5.6-luna", "stream": False},
+            )
+            assert response.status == 200
+            assert (await response.json())["output"][0]["content"][0]["text"] == "web summary"
+
+
+@pytest.mark.parametrize(("prefix", "model"), [
+    ("deepseek", "deepseek-v4-flash"),
+    ("deepseek-v4.1-flash", "deepseek-flash"),
+])
 async def test_deepseek_running_uses_codeproxy_responses_endpoint(
-    monkeypatch,
+    prefix, model, monkeypatch,
     tmp_path,
 ):
     captured = {}
@@ -1542,7 +1582,7 @@ async def test_deepseek_running_uses_codeproxy_responses_endpoint(
             return await shim._deepseek_passthrough_running(
                 request,
                 {
-                    "model": "deepseek",
+                    "model": server_module.DEEPSEEK_ROUTES[prefix],
                     "stream": False,
                     "input": [{"role": "user", "content": "fix it"}],
                     "tools": [
@@ -1570,7 +1610,7 @@ async def test_deepseek_running_uses_codeproxy_responses_endpoint(
     response = await client.post("/test")
     assert response.status == 200
     assert (await response.json())["id"] == "resp_deepseek"
-    assert captured["body"]["model"] == server_module.DEEPSEEK_MODEL_STANDARD
+    assert captured["body"]["model"] == model
     assert captured["body"]["stream"] is False
     assert captured["body"]["tools"][0]["type"] == "namespace"
 
@@ -1578,12 +1618,13 @@ async def test_deepseek_running_uses_codeproxy_responses_endpoint(
     await upstream_client.close()
 
 
-async def test_explicit_deepseek_pro_never_falls_back_to_claude_when_unavailable(
-    monkeypatch,
+@pytest.mark.parametrize("prefix", ["deepseek-pro", "deepseek-flash", "deepseek-v4.1-flash"])
+async def test_explicit_deepseek_never_falls_back_to_claude_when_unavailable(
+    prefix, monkeypatch,
     tmp_path,
 ):
     async def claude(*args, **kwargs):
-        pytest.fail("explicit DeepSeek Pro request must never route to Claude")
+        pytest.fail("explicit DeepSeek request must never route to Claude")
 
     monkeypatch.setattr(server_module, "_deepseek_available", lambda: False)
     monkeypatch.setattr(ShimServer, "_claude_gateway_fallback", claude)
@@ -1596,7 +1637,7 @@ async def test_explicit_deepseek_pro_never_falls_back_to_claude_when_unavailable
         "/v1/responses",
         json={
             "model": "gpt-5.4",
-            "input": "[deepseek-pro] continue fixing",
+            "input": f"[{prefix}] continue fixing",
             "stream": True,
         },
     )

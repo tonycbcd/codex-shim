@@ -1481,3 +1481,206 @@ def test_codegraph_alias_falls_back_to_codegraph_cli_when_exec_is_available():
             "workdir": "/opt/codes/ms/de4-web",
         },
     }
+
+
+def test_web_progress_and_reasoning_do_not_finish_a_codex_turn():
+    result = run_node(r'''
+        import assert from 'node:assert/strict';
+        import { DeepSeekClient } from './vendor/deepseek-web-api/dist/deepseek/client.js';
+        import { resolveToolTurn } from './vendor/deepseek-web-api/dist/deepseek/toolOutcome.js';
+        import { toolDiagnostics } from './vendor/deepseek-web-api/dist/deepseek/chatStream.js';
+        import { buildDeepSeekPrompt, buildToolRecoveryPrompt } from './vendor/deepseek-web-api/dist/deepseek/promptBuild.js';
+        const tools = [{type:'function', function:{name:'read_page', description:'x'.repeat(513514),
+          parameters:{type:'object', required:['url'],properties:{url:{type:'string'}}}}}];
+        const body = {messages:[{role:'user',content:'检查公开网页'}],tools};
+        const built = buildDeepSeekPrompt(body,{reusedSession:false});
+        assert.ok(built.prompt.length < 10000 && built.prompt.includes('read_page') && built.prompt.includes('url'));
+        const progress = '我先直接抓取 dramabox.com 的公开页面与前端资源，看看能定位到哪些可用的数据接口和静态数据源。';
+        const retry = buildToolRecoveryPrompt(body, [], '检查公开网页', 2, progress);
+        assert.ok(!retry.includes('invoke a write-capable tool now'));
+        const turns = [{role:'tool',content:'stale'}, {role:'user',content:'current'},
+                       {role:'tool',content:'evidence_123'}];
+        for (const round of [1,2]) {
+          const prompt = buildToolRecoveryPrompt(body, turns, 'current', round);
+          assert.ok(prompt.includes('evidence_123') && !prompt.includes('stale'));
+        }
+        const turn = (text, reasoning='') => resolveToolTurn(text, reasoning, 't', '', tools);
+        assert.equal(turn(progress).recoverableEmpty, true);
+        assert.equal(turn('', 'unfinished draft').parsed.content, '');
+        assert.equal(turn('我先直接抓取了公开页面，结果如下：目录、搜索。').recoverableEmpty, false);
+        const logger = {debug(){}, info(){}, warn(){}};
+        const client = new DeepSeekClient({}, {}, {get(){}}, logger);
+        const run = {sessionId:'t',prompt:built.prompt,requestTurns:[],latestUserText:'检查公开网页',toolDefinitions:tools};
+        client.prepare = async () => run;
+        client.forceFreshBrowser = async () => {};
+        const attempt = outcome => ({diagnostics:toolDiagnostics(outcome),responseText:outcome.outputText});
+        const call = turn('<tool_call>{"name":"read_page","arguments":{"url":"example.test"}}</tool_call>');
+        const outcomes = [turn(''), turn(progress), call];
+        const recovered = await client.withToolRecovery(body,run,async () => attempt(outcomes.shift()));
+        assert.equal(recovered.retry, 2);
+        assert.equal(recovered.diagnostics.toolCallCount, 1);
+        let attempts = 0;
+        await assert.rejects(client.withToolRecovery(body,run,async () => {
+          attempts++; return attempt(turn(progress));
+        }), /task incomplete/);
+        assert.equal(attempts, 3);
+    ''')
+    assert result.returncode == 0, result.stderr
+
+
+def test_firefox_web_stream_and_session_cleanup():
+    result = run_node(r'''
+        import assert from 'node:assert/strict';
+        import vm from 'node:vm';
+        import {FirefoxWeb} from './scripts/deepseek-firefox.mjs';
+        import {responsesErrorEvent} from './vendor/deepseek-web-api/dist/api/responses.js';
+        const f = new FirefoxWeb();
+        const closed = [];
+        const realm = vm.createContext({location: {origin:'https://chat.deepseek.com'}, TextDecoderStream});
+        f.rpc = async (method, params) => {
+            if (params.awaitPromise === false) return closed.push(params.target.realm);
+            assert.equal(method, 'script.callFunction');
+            assert.ok(!JSON.stringify(params).includes('fake-secret'));
+            const value = await vm.runInContext(`(${params.functionDeclaration})`, realm)(params.arguments[0].value);
+            return {type:'success', realm:params.target.context ?? params.target.realm, result:{value}};
+        };
+        async function send(tab, body, type='text/event-stream') {
+            f.tabs.set(tab,tab);
+            realm.prepared = {token:'fake-secret',powHeader:'proof'};
+            realm.fetch = (path, options) => {
+                assert.equal(path, '/api/v0/chat/completion');
+                assert.equal(options.headers.authorization, 'Bearer fake-secret');
+                assert.equal(JSON.parse(options.body).prompt, 'test');
+                return new Response(new ReadableStream({start(c){
+                    for(const chunk of body) c.enqueue(new TextEncoder().encode(chunk));
+                    c.close();
+                }}), {headers:{'content-type':type}});
+            };
+            return (await f.openFirefoxStream({tab}, {prompt:'test'})).text();
+        }
+        const ok = ['data: {"v":"好"}\n\nevent: cl','ose\ndata: {}\n\n'];
+        assert.equal(await send('good',ok),ok.join(''));
+        await assert.rejects(send('short',['data: {}\n\n']), /ended before close/);
+        await assert.rejects(send('expired',['{"code":40003}'],'application/json'), error =>
+            responsesErrorEvent(error).response.error.code === 'deepseek_web_auth');
+        await assert.rejects(send('sse-auth',['data: {"code":40003}\n\n']), /AUTH_EXPIRED/);
+        const blocked = 'Your account has been suspended until December 17, 2026 12:11';
+        await assert.rejects(send('suspended',[JSON.stringify({code:40003,msg:blocked})],'application/json'),
+            error => responsesErrorEvent(error).response.error.code === 'deepseek_web_account_restricted');
+        await assert.rejects(f.prepare({}), /ACCOUNT_RESTRICTED/);
+        await assert.rejects(send('restricted-sse',['event: error\ndata: '+JSON.stringify({message:blocked})+'\n\n']), /ACCOUNT_RESTRICTED/);
+        realm.location.origin = 'https://example.org';
+        await assert.rejects(send('redirect',ok), /wrong-origin/);
+        assert.deepEqual(closed, ['good','short','expired','sse-auth','suspended','restricted-sse','redirect']);
+        assert.equal(f.realms.size,0);
+    ''')
+    assert result.returncode == 0, result.stderr
+
+
+def test_firefox_prepare_encodes_utf8_without_cross_realm_typed_array():
+    result = run_node(r'''
+        import assert from 'node:assert/strict';
+        import vm from 'node:vm';
+        import {PREPARE_SCRIPT} from './vendor/deepseek-web-api/dist/deepseek/pow.js';
+        const answer = {algorithm:'test', challenge:'测试+%41', salt:'🍊', answer:42, signature:'a/b='};
+        const prepare = vm.runInNewContext(`(${PREPARE_SCRIPT})`, {
+            localStorage:{getItem:()=>JSON.stringify({value:'fixture'})},
+            fetch:async()=>({ok:true,text:async()=>'',json:async()=>({code:0,data:{biz_code:0,biz_data:{challenge:{}}}})}),
+            Worker:class {
+                postMessage(){this.onmessage({data:{type:'pow-answer',answer}})}
+                terminate(){}
+            },
+            URL, Blob, setTimeout, clearTimeout, btoa,
+            TextEncoder:class {encode(){throw Error('Firefox Xray boundary')}},
+        });
+        const out = await prepare({reuseSession:true,sessionId:'test',targetPath:'/fixture'});
+        assert.deepEqual(JSON.parse(Buffer.from(out.powHeader,'base64').toString('utf8')),
+            {...answer,target_path:'/fixture'});
+    ''')
+    assert result.returncode == 0, result.stderr
+
+
+def test_firefox_borrows_only_existing_default_chat_tab_without_navigation():
+    result = run_node(r'''
+        import assert from 'node:assert/strict';
+        import {FirefoxWeb} from './scripts/deepseek-firefox.mjs';
+        const f = new FirefoxWeb();
+        const contexts = [
+          {context:'other',userContext:'default',url:'https://chat.deepseek.com.example.org/'},
+          {context:'private',userContext:'private',url:'https://chat.deepseek.com/'},
+        ];
+        const methods = [];
+        f.rpc = async (method,p) => {
+            methods.push(method);
+            if (method === 'browsingContext.getTree') return {contexts};
+            if (p.awaitPromise === false) return {};
+            return {type:'success',realm:p.target.sandbox,result:{value:'true'}};
+        };
+        await assert.rejects(f.tab(), /TAB_MISSING/);
+        contexts.push({context:'login',userContext:'default',url:'https://chat.deepseek.com/sign_in?next=/'});
+        await assert.rejects(f.tab(), /AUTH_EXPIRED/);
+        contexts.push({context:'user',userContext:'default',url:'https://chat.deepseek.com/a/chat/s/example'});
+        const [a,b] = await Promise.all([f.tab(),f.tab()]);
+        assert.deepEqual([...f.tabs.values()], ['user','user']);
+        await Promise.all([f.run(a,()=>true), f.run(b,()=>true)]);
+        assert.notEqual(f.realms.get(a), f.realms.get(b));
+        await f.close();
+        assert.equal(f.tabs.size,0);
+        assert.ok(methods.every(m=>['browsingContext.getTree','script.callFunction'].includes(m)));
+    ''')
+    assert result.returncode == 0, result.stderr
+
+
+def test_firefox_idle_observer_reports_only_recent_safe_metadata():
+    result = run_node(r'''
+        import assert from 'node:assert/strict';
+        import vm from 'node:vm';
+        import {observeLogin} from './scripts/deepseek-firefox.mjs';
+        let current = false, poll, collect, now = 0;
+        const marks = [];
+        const check = vm.runInNewContext(`(${observeLogin})`, {
+            document:{querySelectorAll:()=>[]}, URL, location:{origin:'https://chat.deepseek.com'},
+            localStorage:{getItem:()=>current ? '{"value":"private"}' : null},
+            performance:{timeOrigin:1000,now:()=>now,mark:name=>marks.push({name,startTime:now}),
+                getEntriesByType:()=>marks,getEntriesByName:name=>marks.filter(e=>e.name===name)},
+            PerformanceObserver:class {constructor(fn){collect=fn} observe(){}},
+            setInterval:fn=>{assert.ok(!poll);poll=fn},addEventListener:()=>{},
+        });
+        assert.equal(check().current,false);
+        current=true; poll();
+        for (const path of ['/api/v0/old','/api/v0/user/current?secret=private','/api/v0/private']) {
+            collect({getEntries:()=>[{name:'https://chat.deepseek.com'+path,responseStatus:200}]});
+            now += path.endsWith('old') ? 40000 : 1000;
+        }
+        current=false;poll();
+        const output=check();
+        assert.equal(output.current,false);
+        assert.deepEqual(Array.from(output.changes,x=>x[1]),['absent','active','present','nearby:current:200:2','nearby:other:200:1','absent']);
+        assert.ok(!JSON.stringify(output).includes('private'));
+    ''')
+    assert result.returncode == 0, result.stderr
+
+
+def test_firefox_restricted_notice_aborts_before_network():
+    result = run_node(r'''
+        import assert from 'node:assert/strict';
+        import vm from 'node:vm';
+        import {FirefoxWeb} from './scripts/deepseek-firefox.mjs';
+        const f = new FirefoxWeb();
+        let requests=0;
+        const realm=vm.createContext({location:{origin:'https://chat.deepseek.com'},
+            localStorage:{getItem:()=>'{"value":"fixture"}'},
+            document:{querySelectorAll:()=>[{textContent:'Your account has been suspended until December 17, 2026 12:11.'}]},
+            fetch(){requests++}});
+        f.connect=async()=>{};
+        f.tab=async()=>{f.tabs.set(0,'test');return 0};
+        f.rpc=async(method,params)=>{
+            if(params.awaitPromise===false)return {};
+            const value=await vm.runInContext(`(${params.functionDeclaration})`,realm)(params.arguments[0].value);
+            return {type:'success',realm:'test',result:{value}};
+        };
+        await assert.rejects(f.ensureLoggedIn(),/ACCOUNT_RESTRICTED/);
+        await assert.rejects(f.prepare({}),/ACCOUNT_RESTRICTED/);
+        assert.equal(requests,0);
+    ''')
+    assert result.returncode == 0, result.stderr

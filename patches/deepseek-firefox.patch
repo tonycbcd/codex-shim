@@ -1,0 +1,146 @@
+--- a/vendor/deepseek-web-api/dist/index.js
++++ b/vendor/deepseek-web-api/dist/index.js
+@@ -1,8 +1,7 @@
+ #!/usr/bin/env node
+ /** CLI entry point for login bootstrap and the local HTTP server. */
++import { FirefoxWeb } from "../../../scripts/deepseek-firefox.mjs";
+ import fs from "node:fs";
+-import { LoginManager } from "./browser/login.js";
+-import { ChromeManager } from "./browser/chrome.js";
+ import { loadConfig } from "./config/env.js";
+ import { DeepSeekClient } from "./deepseek/client.js";
+ import { SessionStore } from "./deepseek/sessionStore.js";
+@@ -24,9 +23,9 @@
+     const config = loadConfig();
+     fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
+     const logger = createLogger(config.debug);
+-    const chrome = new ChromeManager(config, logger);
+-    const login = new LoginManager(chrome, config, logger);
+-    const sessions = new SessionStore(config.sessionsFile, logger);
++    const login = new FirefoxWeb();
++    // Never load another Firefox login’s history from the legacy shared index.
++    const sessions = new SessionStore(null, logger);
+     const client = new DeepSeekClient(config, login, sessions, logger);
+     return { config, logger, client };
+ }
+@@ -34,25 +33,36 @@
+ async function start() {
+     const { config, logger, client } = await buildRuntime();
+     const apiKey = loadApiKey(config.apiKeyFile);
+-    await client.initialize();
++    try { await client.initialize(); }
++    catch (error) {
++        if (error?.message === "DEEPSEEK_WEB_ACCOUNT_RESTRICTED") {
++            console.error("DeepSeek Web: account restricted");
++            process.exit(79);
++        }
++        if (error?.message !== "DEEPSEEK_FIREFOX_TAB_MISSING") throw error;
++        console.error("DeepSeek Web: open chat.deepseek.com in Firefox");
++        process.exit(78);
++    }
+     const server = createServer({ client, apiKeys: apiKey.keys, debug: config.debug });
+     await listen(server, config.port, config.host);
+     logger.info(`deepseek-web-api 已启动：http://${config.host}:${config.port}`);
+     logger.info("路由：POST /v1/responses、POST /v1/chat/completions、GET /v1/models、GET /health");
+     logger.info("API key", { count: apiKey.keys.length, file: config.apiKeyFile, source: apiKey.source });
+-    logger.info("Chrome CDP", { endpoint: config.cdpEndpoint });
++    logger.info("DeepSeek Web: Firefox BiDi");
+     const shutdown = (signal) => {
+         logger.info(`收到 ${signal}，正在停止服务`);
+-        server.close(() => process.exit(0));
++        server.close(async () => { await client.login.close(); process.exit(0); });
+     };
+     process.once("SIGINT", () => shutdown("SIGINT"));
+     process.once("SIGTERM", () => shutdown("SIGTERM"));
+ }
+-/** Ensure browser authentication and exit after refreshing data/auth.json. */
++/** Check Firefox without persisting its credentials. */
+ async function login() {
+-    const { config, logger, client } = await buildRuntime();
+-    await client.initialize();
+-    logger.info("认证信息已写入", { file: config.authFile });
++    const firefox = new FirefoxWeb();
++    try {
++        await firefox.ensureLoggedIn();
++        console.log("Firefox DeepSeek login present");
++    } finally { await firefox.close(); }
+ }
+ function packageVersion() {
+     const parsed = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+--- a/vendor/deepseek-web-api/dist/deepseek/pow.js
++++ b/vendor/deepseek-web-api/dist/deepseek/pow.js
+@@ -3,7 +3,7 @@
+  * Browser script kept as a plain string so tsx/esbuild never injects __name helpers
+  * into Playwright page.evaluate payloads.
+  */
+-const PREPARE_SCRIPT = `async ({ powWorkerUrl, modelType, fallbackToken, sessionId, reuseSession, headers, targetPath }) => {
++export const PREPARE_SCRIPT = `async ({ powWorkerUrl, modelType, fallbackToken, sessionId, reuseSession, headers, targetPath }) => {
+   const record = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+   let token = fallbackToken;
+   const rawToken = localStorage.getItem("userToken");
+@@ -80,7 +80,8 @@
+     });
+   }).finally(() => URL.revokeObjectURL(workerUrl));
+ 
+-  const encoded = new TextEncoder().encode(JSON.stringify({
++  // Avoid iterating a page-owned TypedArray across Firefox sandbox Xrays.
++  const encoded = encodeURIComponent(JSON.stringify({
+     algorithm: answer.algorithm,
+     challenge: answer.challenge,
+     salt: answer.salt,
+@@ -88,8 +89,7 @@
+     signature: answer.signature,
+     target_path: targetPath,
+   }));
+-  let binary = "";
+-  for (const byte of encoded) binary += String.fromCharCode(byte);
++  const binary = encoded.replace(/%([0-9A-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+   const powHeader = btoa(binary);
+ 
+   let resolvedSessionId = sessionId;
+--- a/vendor/deepseek-web-api/dist/deepseek/client.js
++++ b/vendor/deepseek-web-api/dist/deepseek/client.js
+@@ -298,32 +298,33 @@
+             : built?.prompt.trim() ?? "";
+         if (!prompt)
+             throw new HttpError(400, "empty input");
+-        const auth = await this.login.dumpCurrent();
+-        const page = await this.login.page();
+-        const prepared = await prepareCompletion({
+-            page,
++        const options = {
+             powWorkerUrl: this.config.powWorkerUrl,
+             modelType,
+-            fallbackToken: auth.token,
+             sessionId: retryFrom ? null : reusedSession ? conversation?.sessionId ?? null : null,
+             reuseSession: retryFrom ? false : reusedSession,
++        };
++        const firefox = this.login.openFirefoxStream;
++        const prepared = firefox ? await this.login.prepare(options) : await prepareCompletion({
++            ...options, fallbackToken: (await this.login.dumpCurrent()).token, page: await this.login.page(),
+         });
+         const parentMessageId = retryFrom
+             ? null
+             : reusedSession
+                 ? conversation?.parentMessageId ?? this.sessions.get(prepared.sessionId)?.lastResponseMessageId ?? null
+                 : null;
+-        const currentAuth = await this.login.dumpCurrent();
+-        const upstream = await openCompletionStream(this.config.baseUrl, currentAuth, {
+-            token: prepared.token,
+-            powHeader: prepared.powHeader,
++        const request = {
+             sessionId: prepared.sessionId,
+             modelType,
+             prompt,
+             thinking,
+             search,
+             parentMessageId,
+-        });
++        };
++        const upstream = firefox ? await this.login.openFirefoxStream(prepared, request)
++            : await openCompletionStream(this.config.baseUrl, await this.login.dumpCurrent(), {
++                ...request, token: prepared.token, powHeader: prepared.powHeader,
++            });
+         const retry = retryFrom ? retryFrom.retry + 1 : 0;
+         this.logger.debug("DeepSeek completion prepared", {
+             sessionId: prepared.sessionId,

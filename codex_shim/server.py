@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
 
 from .cursor_passthrough import (
     CURSOR_MODEL_SLUG,
@@ -80,6 +80,13 @@ DEEPSEEK_SESSIONS_FILE = Path(__file__).resolve().parents[1] / ".deepseek-web-da
 DEEPSEEK_MAX_SESSIONS_BYTES = 32 * 1024 * 1024
 DEEPSEEK_MODEL_STANDARD = "deepseek-v4-flash"
 DEEPSEEK_MODEL_PRO = "deepseek-v4-pro"
+DEEPSEEK_MODEL_FLASH = "deepseek-flash"
+DEEPSEEK_ROUTES = {
+    "deepseek": DEEPSEEK_MODEL_STANDARD,
+    "deepseek-pro": DEEPSEEK_MODEL_PRO,
+    "deepseek-flash": DEEPSEEK_MODEL_FLASH,
+    "deepseek-v4.1-flash": DEEPSEEK_MODEL_FLASH,
+}
 
 # Kimi Web API configuration (direct REST, no Chrome)
 KIMI_AUTH_FILE = Path(__file__).resolve().parents[1] / ".kimi-web-data" / "auth.json"
@@ -679,6 +686,9 @@ class ShimServer:
                     self._session_platforms.pop(next(iter(self._session_platforms)))
                 self._session_platforms[session_id] = explicit_platform
             return explicit_platform
+        # Codex resends its default GPT model on follow-ups and compaction.
+        if session_id and self._session_platforms.get(session_id) in DEEPSEEK_ROUTES:
+            return self._session_platforms[session_id]
         requested_model = str((body or {}).get("model") or "").strip().lower()
         if requested_model.startswith("gpt-") and _chatgpt_platform_upstream_model(
             requested_model
@@ -1287,6 +1297,12 @@ class ShimServer:
             if process is None or process.returncode is not None:
                 code = None if process is None else process.returncode
                 await self._stop_deepseek_service()
+                if code == 79:
+                    raise web.HTTPForbidden(text="DeepSeek Web 账号受限，已停止请求。请查看官网通知或联系官方支持。")
+                if code == 78:
+                    raise web.HTTPForbidden(text="请在 Firefox 普通窗口打开 chat.deepseek.com 并保持该标签页开启。")
+                if code == 77:
+                    raise web.HTTPForbidden(text="DeepSeek Web 登录已失效，请在 Firefox 重新登录 chat.deepseek.com 后重试。")
                 raise RuntimeError(f"DeepSeek Web API exited during startup (code={code})")
             if await self._deepseek_healthcheck():
                 print(f"[shim] DeepSeek Web API started on demand pid={process.pid}", flush=True)
@@ -1294,7 +1310,7 @@ class ShimServer:
             await asyncio.sleep(0.25)
 
         await self._stop_deepseek_service()
-        raise RuntimeError("DeepSeek Web API did not become healthy within 20 seconds")
+        raise RuntimeError("DeepSeek Web adapter not ready after 20s; check Firefox remote debugging and login at chat.deepseek.com")
 
     @staticmethod
     def _reset_oversized_deepseek_sessions() -> None:
@@ -1337,7 +1353,7 @@ class ShimServer:
             pruned_sessions = {sid: sessions[sid] for sid in kept_ids}
             # Rebuild convs to only reference kept sessions.
             pruned_convs = {k: v for k, v in convs.items() if v in kept_ids}
-            payload = json.dumps({"sessions": pruned_sessions, "convs": pruned_convs}, ensure_ascii=False)
+            payload = json.dumps({"sessions": pruned_sessions, "convs": pruned_convs}, ensure_ascii=False, separators=(",", ":"))
             temporary.write_text(payload + "\n", encoding="utf-8")
             temporary.chmod(0o600)
             temporary.replace(DEEPSEEK_SESSIONS_FILE)
@@ -1608,7 +1624,6 @@ class ShimServer:
         body = await request.json()
         _log_incoming_request("/v1/responses", body)
         print(f"[DEBUG] responses() called, model={body.get('model')}, session_id={request.headers.get('session_id','')}", flush=True)
-        body = await self._maybe_apply_auto_router(body)
         # Prefer an explicit prefix in the newest user message. The patched
         # Codex client may instead send the same choice as first_platform.
         body, prefix_platform = _check_and_strip_platform_prefix(body)
@@ -1618,28 +1633,18 @@ class ShimServer:
         # override prefixes retained in older conversation history.
         explicit_platform = requested_platform or prefix_platform or header_platform or None
         platform = self._resolve_session_platform(request, explicit_platform, body)
+        if platform not in DEEPSEEK_ROUTES:
+            body = await self._maybe_apply_auto_router(body)
         body = self._normalize_explicit_platform_model(body, explicit_platform)
         if platform:
             print(f"[shim] Platform prefix detected: [{platform}]", flush=True)
-            if platform == "deepseek":
-                if _deepseek_available():
-                    body["model"] = DEEPSEEK_MODEL_STANDARD
-                    return await self._deepseek_passthrough(request, body, "/v1/responses")
-                else:
+            if platform in DEEPSEEK_ROUTES:
+                if not _deepseek_available():
                     raise web.HTTPServiceUnavailable(
-                        text="DeepSeek is not available; explicit [deepseek] requests will not switch models"
+                        text=f"DeepSeek is not available; explicit [{platform}] requests will not switch models"
                     )
-            elif platform == "deepseek-pro":
-                if _deepseek_available():
-                    body["model"] = DEEPSEEK_MODEL_PRO
-                    return await self._deepseek_passthrough(request, body, "/v1/responses")
-                else:
-                    raise web.HTTPServiceUnavailable(
-                        text=(
-                            "DeepSeek Pro is not available; explicit [deepseek-pro] "
-                            "requests will not switch models"
-                        )
-                    )
+                body["model"] = DEEPSEEK_ROUTES[platform]
+                return await self._deepseek_passthrough(request, body, "/v1/responses")
             elif platform in BEDROCK_OPUS_PLATFORMS:
                 bedrock_model_id, bedrock_source_tag = BEDROCK_OPUS_PLATFORMS[platform]
                 route = self._route_bedrock_opus(bedrock_model_id)
@@ -1772,12 +1777,16 @@ class ShimServer:
     async def responses_compact(self, request: web.Request) -> web.StreamResponse:
         body = await request.json()
         _log_incoming_request("/v1/responses/compact", body)
-        body = await self._maybe_apply_auto_router(body)
         body, prefix_platform = _check_and_strip_platform_prefix(body)
         requested_platform = str(body.pop("first_platform", "") or "").strip().lower()
         header_platform = _prime_loopback_platform(request)
         explicit_platform = requested_platform or prefix_platform or header_platform or None
         platform = self._resolve_session_platform(request, explicit_platform, body)
+        if platform in DEEPSEEK_ROUTES:
+            compact_body = _compact_request_body(body, DEEPSEEK_ROUTES[platform])
+            response = await self._deepseek_passthrough(request, compact_body, "/v1/responses")
+            return await _as_compact_response(response, platform)
+        body = await self._maybe_apply_auto_router(body)
         body = self._normalize_explicit_platform_model(body, explicit_platform)
         if (platform == "chatgpt" or str(platform).startswith(("chatgpt-", "gpt-"))) and chatgpt_passthrough_available():
             model = _chatgpt_platform_upstream_model(platform) or CHATGPT_MODEL_SLUG
@@ -2690,6 +2699,8 @@ class ShimServer:
     @staticmethod
     def _is_malformed_tool_call(text: str) -> bool:
         """Detect XML-like pseudo tool calls emitted as plain model text."""
+        if "</exec_calls>" in text.lower():
+            return True
         if bool(
             re.search(
                 r"(?:<\s*|(?m:^\s*))(?:_?calls?|tool[_-]?calls?|invoke|parameter)\b[^>\n]*>",
@@ -2907,6 +2918,25 @@ class ShimServer:
                     }
             if arguments is None:
                 arguments = arguments_from_parameters(body_text)
+            if arguments is None and tag == name == "exec_command":
+                # Some Web replies use named XML children rather than parameter tags.
+                fields = list(direct_block.finditer(body_text))
+                if fields and not direct_block.sub("", body_text).strip():
+                    parsed = {}
+                    for field in fields:
+                        key = field.group("tag")
+                        if key in parsed or field.group("attrs").strip():
+                            break
+                        value = html.unescape(field.group("body").strip())
+                        if key in {"login", "tty", "yield_time_ms", "max_output_tokens", "prefix_rule"}:
+                            try:
+                                value = json.loads(value)
+                            except ValueError:
+                                break
+                        parsed[key] = value
+                    else:
+                        if parsed.get("cmd"):
+                            arguments = parsed
             if isinstance(arguments, str):
                 try:
                     arguments = json.loads(arguments)
@@ -4201,13 +4231,15 @@ class ShimServer:
         if not api_key:
             raise web.HTTPServiceUnavailable(
                 text=(
-                    "DeepSeek API key not found; explicit DeepSeek requests "
+                    "Local DeepSeek Web adapter credential missing; explicit DeepSeek requests "
                     "will not switch models"
                 )
             )
 
         try:
             await self._acquire_deepseek_service()
+        except web.HTTPForbidden:
+            raise
         except Exception as exc:
             raise web.HTTPServiceUnavailable(
                 text=(
@@ -4246,7 +4278,7 @@ class ShimServer:
         if not api_key:
             raise web.HTTPServiceUnavailable(
                 text=(
-                    "DeepSeek API key not found; explicit DeepSeek requests "
+                    "Local DeepSeek Web adapter credential missing; explicit DeepSeek requests "
                     "will not switch models"
                 )
             )
@@ -4544,9 +4576,10 @@ class ShimServer:
         api_key: str,
     ) -> web.StreamResponse:
         """Proxy Responses traffic through the vendored codeproxy adapter."""
-        use_pro = str(body.get("model") or "").lower() == DEEPSEEK_MODEL_PRO
-        ds_model = DEEPSEEK_MODEL_PRO if use_pro else DEEPSEEK_MODEL_STANDARD
-        source_tag = "[deepseek-pro]" if use_pro else "[deepseek]"
+        requested = str(body.get("model") or "").lower()
+        platform = next((key for key, model in DEEPSEEK_ROUTES.items() if model == requested), "deepseek")
+        ds_model = DEEPSEEK_ROUTES[platform]
+        source_tag = f"[{platform}]"
         forwarded_body = _sanitize_deepseek_body(body)
         forwarded_body["model"] = ds_model
         forwarded_body["stream"] = body.get("stream", True)
@@ -4614,29 +4647,50 @@ class ShimServer:
             },
         )
         await downstream.prepare(request)
+        response_id = f"resp_web_{uuid.uuid4().hex}"
+        failure = "DeepSeek Web 上游流提前关闭，任务未完成。"
+        terminal = False
         try:
             async for line in _sse_lines(upstream):
                 if line == "[DONE]":
-                    await downstream.write(b"data: [DONE]\n\n")
-                    continue
+                    break
                 try:
                     payload = json.loads(line)
                 except json.JSONDecodeError:
-                    await downstream.write(f"data: {line}\n\n".encode())
-                    continue
-                _rewrite_response_model(payload, "deepseek-pro" if use_pro else "deepseek")
+                    failure = "DeepSeek Web 返回了无法解析的流事件。"
+                    break
+                if not isinstance(payload, dict):
+                    break
+                kind = payload.get("type")
+                if kind == "error":
+                    failure = "DeepSeek Web 请求失败，请检查网页连接和登录状态。"
+                    break
+                if isinstance(payload.get("response"), dict):
+                    response_id = payload["response"].get("id") or response_id
+                elif kind in {"response.completed", "response.failed", "response.incomplete"}:
+                    break
+                _rewrite_response_model(payload, platform)
                 payload = _ensure_source_tag_on_response_completed(payload, source_tag)
                 payload = _sanitize_deepseek_codeproxy_event(payload, source_tag)
                 if payload is None:
-                    print("[shim] Suppressed DeepSeek codeproxy internal markup event", flush=True)
                     continue
                 await _write_sse(downstream, payload)
-        except (ConnectionResetError, _asyncio.CancelledError):
-            upstream.close()
-            raise
+                if kind in {"response.completed", "response.failed", "response.incomplete"}:
+                    terminal = True
+                    break
+        except (ClientError, asyncio.TimeoutError) as exc:
+            print(f"[shim] DeepSeek upstream stream error: {type(exc).__name__}", flush=True)
         finally:
-            if not upstream.closed:
-                upstream.close()
+            upstream.close()
+        if not terminal:
+            print(f"[shim] {failure}", flush=True)
+            await _write_sse(downstream, {
+                "type": "response.failed",
+                "response": {"id": response_id, "object": "response", "model": platform,
+                             "created_at": int(time.time()), "status": "failed", "output": [],
+                             "error": {"code": "deepseek_web_stream_error", "message": failure}},
+            })
+        await downstream.write(b"data: [DONE]\n\n")
         await downstream.write_eof()
         return downstream
 
@@ -6157,6 +6211,7 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
     Returns (modified_body, platform) where platform is one of:
     - "deepseek" for [deepseek]
     - "deepseek-pro" for [deepseek-pro]
+    - "deepseek-flash" for [deepseek-flash] or [deepseek-v4.1-flash]
     - "chatgpt" for [chatgpt]
     - "chatgpt-5.4" for [chatgpt-5.4]
     - "chatgpt-5.5" for [chatgpt-5.5]
@@ -6171,7 +6226,7 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
     """
     import re
     prefix_pattern = re.compile(
-        r'\A[ \t]*\[(gpt-[a-z0-9][a-z0-9._-]*|deepseek-pro|deepseek|chatgpt-6|chatgpt-5\.6|chatgpt-5\.5|chatgpt-5\.4|chatgpt|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi|grok-4\.6|grok-build|grok|gemini)\][ \t]*',
+        r'\A[ \t]*\[(gpt-[a-z0-9][a-z0-9._-]*|deepseek-flash|deepseek-v4\.1-flash|deepseek-pro|deepseek|chatgpt-6|chatgpt-5\.6|chatgpt-5\.5|chatgpt-5\.4|chatgpt|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi|grok-4\.6|grok-build|grok|gemini)\][ \t]*',
         re.IGNORECASE,
     )
     # Codex's editor integration wraps the real prompt in an IDE context
@@ -6183,6 +6238,8 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
 
     def normalize_platform(value: str) -> str:
         platform = value.lower()
+        if platform == "deepseek-v4.1-flash":
+            return "deepseek-flash"
         # keep claude-opus-X variants as-is; normalize aliases
         if platform in {"claud", "kiro"}:
             return "claude"
@@ -6303,7 +6360,7 @@ def _strip_leading_source_tags(text: str) -> str:
     if not isinstance(text, str) or not text:
         return text
     prefix_pattern = re.compile(
-        r'^\s*\[(gpt-[a-z0-9][a-z0-9._-]*|deepseek-pro|deepseek|chatgpt(?:-[^\]]+)?|chatgpt [^\]]+|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claude [^\]]+|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi)\]\s*',
+        r'^\s*\[(gpt-[a-z0-9][a-z0-9._-]*|deepseek-flash|deepseek-v4\.1-flash|deepseek-pro|deepseek|chatgpt(?:-[^\]]+)?|chatgpt [^\]]+|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claude [^\]]+|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi)\]\s*',
         re.IGNORECASE,
     )
     current = text
@@ -6347,7 +6404,7 @@ def _deepseek_available() -> bool:
 
 
 def _get_deepseek_api_key() -> str | None:
-    """Read DeepSeek API key from file."""
+    """Read the local Web adapter secret, not an official DeepSeek key."""
     try:
         return DEEPSEEK_API_KEY_FILE.read_text().strip()
     except Exception:
@@ -6390,7 +6447,7 @@ def _strip_deepseek_source_tag(item: dict[str, Any]) -> None:
     if item.get("role") != "assistant":
         return
     content = item.get("content")
-    prefix = re.compile(r"^\s*\[(?:deepseek-pro|deepseek)\]\s*", re.IGNORECASE)
+    prefix = re.compile(r"^\s*\[(?:deepseek-flash|deepseek-v4\.1-flash|deepseek-pro|deepseek)\]\s*", re.IGNORECASE)
     if isinstance(content, str):
         item["content"] = prefix.sub("", content, count=1)
         return
@@ -6571,7 +6628,7 @@ def _strip_deepseek_previous_calls_text(text: str) -> str:
         cleaned,
     )
     cleaned = re.sub(
-        r"(?im)^\s*\[deepseek(?:-pro)?\]\s*</previous_calls>\s*$",
+        r"(?im)^\s*\[deepseek(?:-pro|-flash|-v4\.1-flash)?\]\s*</previous_calls>\s*$",
         "",
         cleaned,
     )
@@ -7121,18 +7178,8 @@ def _sanitize_deepseek_body(body: dict[str, Any]) -> dict[str, Any]:
         )
     sanitized["instructions"] = "\n\n".join(instruction_blocks)
 
-    # Keep the active task narrow. DeepSeek degrades badly when unrelated prior
-    # tasks are replayed, especially in long Codex sessions where the client
-    # resends a large conversation history on every turn.
-    #
-    # Policy:
-    # - explicit continuation ("继续修复"/"retry"/etc.): keep the concrete task
-    #   it refers to plus its tool chain
-    # - normal new task: also keep the immediately preceding user turn and its
-    #   assistant/tool chain. Codex frequently sends contextual follow-ups that
-    #   are not phrased with one of the continuation keywords; keeping zero
-    #   prior turns made DeepSeek appear memoryless inside the same session.
-    #   Older tasks are still discarded to avoid cross-task pollution.
+    # Retain up to six dialogue turns, but only replay tools for the
+    # previous and current turn (or the concrete task on continuation).
     context_start_index = latest_user_index
     tool_history_start_index = latest_user_index
     if latest_user_index is not None:
@@ -7148,8 +7195,8 @@ def _sanitize_deepseek_body(body: dict[str, Any]) -> dict[str, Any]:
             tool_history_start_index = latest_user_index
         else:
             previous_position = max(0, anchor_position - 1)
-            context_start_index = user_indices[previous_position]
-            tool_history_start_index = context_start_index
+            context_start_index = user_indices[max(0, anchor_position - 5)]
+            tool_history_start_index = user_indices[previous_position]
         tool_history_offset = tool_history_start_index - context_start_index
         current_turn_offset = current_user_index - context_start_index
         input_items = input_items[context_start_index:]

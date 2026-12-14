@@ -222,7 +222,10 @@ function nativeEventAdapter(nativeTypes) {
     };
 }
 
+const WEB_FLASH = "deepseek-flash";
+
 function deepSeekSourceTag(model) {
+    if (model === WEB_FLASH) return "[deepseek-flash]";
     return String(model ?? "").toLowerCase().includes("pro")
         ? "[deepseek-pro]"
         : "[deepseek]";
@@ -236,7 +239,7 @@ function sourceEventAdapter(model) {
         if (typeof text !== "string" || !text) {
             return text;
         }
-        if (/^\[deepseek(?:-pro)?\]\s*/i.test(text)) {
+        if (/^\[deepseek(?:-pro|-flash|-v4\.1-flash)?\]\s*/i.test(text)) {
             return text;
         }
         return `${tag} ${text}`;
@@ -305,6 +308,8 @@ function sourceEventAdapter(model) {
 function deepSeekChatFetch(client) {
     return async (_input, init = {}) => {
         const chatRequest = JSON.parse(String(init.body ?? "{}"));
+        // Web exposes Flash (default) vs Pro (expert), not a dated snapshot selector.
+        if (chatRequest.model === WEB_FLASH) chatRequest.model = "flash";
         chatRequest.stream = true;
         chatRequest.stream_options = {
             ...(chatRequest.stream_options ?? {}),

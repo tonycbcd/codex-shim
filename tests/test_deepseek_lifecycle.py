@@ -120,3 +120,45 @@ def test_deepseek_keeps_session_index_within_limit(monkeypatch, tmp_path: Path):
     ShimServer._reset_oversized_deepseek_sessions()
 
     assert sessions_file.read_text() == original
+
+
+@pytest.mark.parametrize('ending', ['eof', 'done', 'error', 'broken', 'response.failed', 'response.completed'])
+async def test_deepseek_sse_has_one_terminal_event(monkeypatch, tmp_path, ending):
+    import json
+    from aiohttp import ClientSession, web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    async def upstream(request):
+        wire = 'data: {"type":"response.created","response":{"id":"resp_test"}}\n\n'
+        if ending == 'done':
+            wire += 'data: [DONE]\n\n'
+        elif ending == 'broken':
+            wire += 'data: {bad\n\n'
+        elif ending != 'eof':
+            payload = {'type': ending, 'response': {'id': 'resp_test', 'output': []}}
+            if ending == 'response.failed':
+                payload['response']['error'] = {'code': 'deepseek_web_auth', 'message': 'login'}
+            wire += 'data: ' + json.dumps(payload) + '\n\ndata: [DONE]\n\n'
+        return web.Response(text=wire, content_type='text/event-stream')
+
+    shim = ShimServer(tmp_path / 'settings.json')
+    async def proxy(request):
+        async with ClientSession() as session:
+            return await shim._deepseek_codeproxy_responses(
+                request, {'model': 'deepseek-flash', 'input': 'test', 'stream': True},
+                session, api_key='fixture')
+
+    app, local = web.Application(), web.Application()
+    app.router.add_post('/v1/responses', upstream)
+    local.router.add_post('/', proxy)
+    async with TestServer(app) as origin, TestClient(TestServer(local)) as client:
+        monkeypatch.setattr(server, 'DEEPSEEK_API_BASE', str(origin.make_url('')).rstrip('/'))
+        r = await client.post('/')
+        text = await r.text()
+        events = [json.loads(l[6:]) for l in text.splitlines() if l.startswith('data: {')]
+        terminal = 'response.completed' if ending == 'response.completed' else 'response.failed'
+        assert [e['type'] for e in events] == ['response.created', terminal]
+        assert events[-1]['response']['id'] == 'resp_test'
+        if terminal == 'response.failed':
+            assert events[-1]['response']['error']['message']
+        assert text.count('[DONE]') == 1

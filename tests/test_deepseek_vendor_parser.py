@@ -94,7 +94,7 @@ const client = {
     emit({id:'chat_2',object:'chat.completion.chunk',created:1,model:'deepseek',choices:[{index:0,delta:{},finish_reason:'tool_calls'}],usage:{prompt_tokens:1,completion_tokens:1,total_tokens:2}});
   }
 };
-const body={model:'deepseek',input:'patch it',tools:[{type:'apply_patch'}]};
+const body={model:'deepseek-flash',input:'patch it',tools:[{type:'apply_patch'}]};
 const events=[]; for await (const event of streamCodeproxyResponses(body,client)) events.push(event);
 console.log(JSON.stringify({upstreamBody,events}));
 """
@@ -140,10 +140,24 @@ const proResponse=await completeCodeproxyResponses(
   {model:'deepseek-v4-pro',stream:false,input:'Hello'},
   clientFor('你好')
 );
-console.log(JSON.stringify({streamEvents,proResponse}));
+const flashEvents=[];
+for await (const event of streamCodeproxyResponses(
+  {model:'deepseek-flash',stream:true,input:'Hello'}, clientFor('你好')
+)) flashEvents.push(event);
+const flashClient=clientFor('你好');
+let webModel;
+const flashResponse=await completeCodeproxyResponses(
+  {model:'deepseek-flash',stream:false,input:'Hello'},
+  {streamChat(body, emit) { webModel=body.model; return flashClient.streamChat(body, emit); }}
+);
+console.log(JSON.stringify({streamEvents,proResponse,flashResponse,webModel,flashEvents}));
 """
     )
 
+    assert result["webModel"] == "flash"
+    assert [event["delta"] for event in result["flashEvents"]
+            if event["type"] == "response.output_text.delta"] == ["[deepseek-flash] 你好"]
+    assert result["flashResponse"]["output"][0]["content"][0]["text"] == "[deepseek-flash] 你好"
     delta = next(
         event
         for event in result["streamEvents"]
@@ -667,3 +681,35 @@ console.log(JSON.stringify(parseToolCalls(text, 'test', definitions)));
         "projectPath": "/workspace/de4-web",
         "query": "deletePhotos verified status",
     }
+
+
+def test_deepseek_web_stream_error_is_terminal_and_redacted():
+    result = _run_node_json(r'''
+import { handleResponses } from './vendor/deepseek-web-api/dist/api/responses.js';
+import { openCompletionStream } from './vendor/deepseek-web-api/dist/deepseek/completion.js';
+let wire='',status;
+const response={flushHeaders(){},writeHead(code){status=code;},setHeader(){},write(s){wire+=s;},end(s=''){wire+=s;}};
+globalThis.fetch=async()=>Response.json({code:40003,msg:'sensitive-probe'});
+const client={async streamChat(){await openCompletionStream('http://localhost',{},{});}};
+await handleResponses(response,{model:'deepseek-flash',input:'test',stream:true},client);
+console.log(JSON.stringify({wire,status}));
+''')
+    wire = result['wire']
+    assert result['status'] == 403
+    assert json.loads(wire)['error']['code'] == 'deepseek_web_auth'
+    assert 'sensitive-probe' not in wire
+
+
+def test_deepseek_restricted_before_stream_does_not_retry_or_prompt_login():
+    result = _run_node_json(r'''
+import {handleResponses} from './vendor/deepseek-web-api/dist/api/responses.js';
+let wire='',status,calls=0;
+const response={writeHead(code){status=code;},end(s=''){wire+=s;}};
+const client={async streamChat(){calls++;throw Error('DEEPSEEK_WEB_ACCOUNT_RESTRICTED');}};
+await handleResponses(response,{model:'deepseek-flash',input:'test',stream:true},client);
+console.log(JSON.stringify({wire,status,calls}));
+''')
+    assert result['status'] == 403 and result['calls'] == 1
+    error = json.loads(result['wire'])['error']
+    assert error['code'] == 'deepseek_web_account_restricted'
+    assert '重新登录' not in error['message']

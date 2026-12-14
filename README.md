@@ -54,6 +54,28 @@ local:
   benchmark section below explains how to measure your own setup against
   an explicit oracle before quoting numbers.
 
+### DeepSeek Web routing
+
+Use `[deepseek-flash] ` for the current Flash mode at `chat.deepseek.com`.
+`[deepseek-v4.1-flash] ` is an alias, not a pinned checkpoint. `[deepseek]`
+and `[deepseek-pro]` retain their default and expert modes. These prefixes use
+only the local Web adapter on `127.0.0.1:8766`, not a paid DeepSeek API key.
+Use Node 22+ and sign in to chat.deepseek.com in the default Firefox context.
+Enable Firefox WebDriver BiDi on loopback only (port 9222 or DS_FIREFOX_PORT).
+Keep the signed-in tab open. The adapter uses an isolated sandbox in that tab
+without navigating or closing it. It starts on demand and releases its
+BiDi session on idle shutdown. Another active controller may block startup.
+While the document remains open, a passive diagnostic observes login transitions
+and recent same-origin API categories/status codes. It sends no keepalive and
+logs only bounded metadata on a signed-out startup. Reloading clears the timeline.
+Explicit suspension notices stop requests rather than prompting a login retry.
+The Firefox adapter keeps session mappings in memory only, not in the shared
+legacy sessions.json. Stop the adapter before switching accounts and start a
+fresh Codex thread: client-supplied conversation history is separate.
+No Chrome fallback, credential export or refresh cron job is needed. If Firefox
+signs out, sign in there and retry. Reapply the vendor changes after reinstalling
+with `bash scripts/apply-deepseek-tool-recovery-patch.sh`.
+
 ### DeepSeek protocol compatibility
 
 DeepSeek uses the vendored `@codeproxy/core` Responses API adapter rather than

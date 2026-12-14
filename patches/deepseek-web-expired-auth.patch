@@ -1,0 +1,75 @@
+--- a/vendor/deepseek-web-api/dist/browser/login.js
++++ b/vendor/deepseek-web-api/dist/browser/login.js
+@@ -1,7 +1,7 @@
+ import { CLIENT_HEADERS, COMPLETION_PATH } from "../config/constants.js";
+ import { dumpAuth, loadAuth, readUserToken, tryLoadAuth } from "./authDump.js";
+ /** Probe challenge API from Node using a saved auth snapshot. */
+-async function nodeAuthWorks(baseUrl, auth) {
++async function nodeAuthWorks(baseUrl, auth, headlessStart) {
+     try {
+         const response = await fetch(`${baseUrl}/api/v0/chat/create_pow_challenge`, {
+             method: "POST",
+@@ -18,6 +18,8 @@
+         if (!response.ok)
+             return false;
+         const data = await response.json();
++        if (headlessStart && data?.code === 40003)
++            throw new Error("DEEPSEEK_WEB_AUTH_EXPIRED");
+         if (typeof data !== "object" || data === null)
+             return false;
+         if (!("code" in data) || !("data" in data))
+@@ -27,7 +29,8 @@
+             return false;
+         return data.code === 0 && nested.biz_code === 0;
+     }
+-    catch {
++    catch (error) {
++        if (error.message === "DEEPSEEK_WEB_AUTH_EXPIRED") throw error;
+         return false;
+     }
+ }
+@@ -117,7 +120,7 @@
+      */
+     async ensureLoggedIn() {
+         const saved = tryLoadAuth(this.config.authFile);
+-        if (saved && (await nodeAuthWorks(this.config.baseUrl, saved))) {
++        if (saved && (await nodeAuthWorks(this.config.baseUrl, saved, !this.config.showBrowser && process.argv[2] === "start"))) {
+             this.cachedAuth = saved;
+             this.logger.info("已复用 data/auth.json 登录态（无需打开浏览器）");
+             return saved;
+--- a/vendor/deepseek-web-api/dist/index.js
++++ b/vendor/deepseek-web-api/dist/index.js
+@@ -82,6 +82,6 @@
+ })
+     .catch((error) => {
+     console.error(`deepseek-web-api: ${errorMessage(error)}`);
+-    process.exit(1);
++    process.exit(error?.message === "DEEPSEEK_WEB_AUTH_EXPIRED" ? 77 : 1);
+ });
+ //# sourceMappingURL=index.js.map
+\ No newline at end of file
+--- a/vendor/deepseek-web-api/dist/deepseek/completion.js
++++ b/vendor/deepseek-web-api/dist/deepseek/completion.js
+@@ -15,7 +15,7 @@
+     // Cookies are refreshed from Chrome before each request to follow token rotation.
+     if (auth.cookie)
+         headers.set("cookie", auth.cookie);
+-    return fetch(`${baseUrl}${COMPLETION_PATH}`, {
++    const response = await fetch(`${baseUrl}${COMPLETION_PATH}`, {
+         method: "POST",
+         headers,
+         body: JSON.stringify({
+@@ -30,5 +30,12 @@
+             preempt: false,
+         }),
+     });
++    // The Web endpoint can return a JSON error with HTTP 200 instead of SSE.
++    if (response.headers?.get("content-type")?.includes("application/json")) {
++        const body = await response.json();
++        if (body?.code === 40003) throw new Error("DeepSeek Web Authorization Failed");
++        throw new Error("DeepSeek Web returned JSON instead of an event stream");
++    }
++    return response;
+ }
+ //# sourceMappingURL=completion.js.map
+\ No newline at end of file
