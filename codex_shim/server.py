@@ -31,7 +31,7 @@ from .cursor_passthrough import (
 )
 from . import router as router_module
 from . import deepseek_status as ds
-from .firefox_runtime import DedicatedFirefox, port_free
+from .firefox_runtime import FirefoxHeartbeat, configure_heartbeat_log
 from .deepseek_monitor import DeepSeekMonitor
 from .hostguard import build_allowed_hosts, host_guard_middleware
 from .settings import (
@@ -73,8 +73,7 @@ DEBUG_DIR = Path(__file__).resolve().parents[1] / ".codex-shim"
 CODEX_CONFIG_PATH = Path.home() / ".codex" / "config.toml"
 PICKER_TOKEN_HEADER = "X-Codex-Shim-Picker-Token"
 # DeepSeek Web API configuration
-DEEPSEEK_PORT = int(os.environ.get("SHIM_DS_PORT", "8766")) if "SHIM_DS_FIREFOX_HOME" in os.environ else 8766
-DEEPSEEK_API_BASE = f"http://127.0.0.1:{DEEPSEEK_PORT}"
+DEEPSEEK_API_BASE = "http://127.0.0.1:8766"
 DEEPSEEK_API_KEY_FILE = Path(__file__).resolve().parents[1] / ".deepseek-web-data" / ".api-key"
 DEEPSEEK_RUN_SCRIPT = Path(__file__).resolve().parents[1] / ".deepseek-web-data" / "run.sh"
 DEEPSEEK_LOG_FILE = Path(__file__).resolve().parents[1] / ".deepseek-web-data" / "server.log"
@@ -652,7 +651,7 @@ class ShimServer(DeepSeekMonitor):
        self._deepseek_lock = asyncio.Lock()
        self._chatgpt_auth_lock = asyncio.Lock()
        self._ds = ds.DeepSeekStatus()
-       self._firefox: DedicatedFirefox | None = None
+       self._firefox: FirefoxHeartbeat | None = None
        self._deepseek_users = 0
        self._deepseek_process: asyncio.subprocess.Process | None = None
        self._deepseek_log_handle: Any | None = None
@@ -1274,10 +1273,13 @@ class ShimServer(DeepSeekMonitor):
         async with self._deepseek_lock:
             if self._ds.block == ds.RESTRICTED:
                 self._ds.check()
+            if self._firefox:
+                self._firefox.check()
+                return await self.deepseek_status(request)
             if self._deepseek_users or self._deepseek_process is not None:
                 raise web.HTTPConflict(text="DeepSeek adapter is active")
             try:
-                state = await self._probe_deepseek(restore=False)
+                state = await ds.probe_firefox()
             except OSError:
                 state = "unknown"
             self._ds.observe(state, manual=True)
@@ -1291,7 +1293,9 @@ class ShimServer(DeepSeekMonitor):
             service = "failed"
         status = self._ds.snapshot(service)
         if self._firefox:
-            status.update(browser_mode="dedicated", browser_running=self._firefox.running)
+            status.update(self._firefox.snapshot(), service="monitor_only")
+            if self._ds.block != ds.RESTRICTED:
+                status.update(blocked="deepseek_transport_unavailable", issue="deepseek_transport_unavailable")
         return web.json_response(status, headers={"Cache-Control": "no-store"})
 
     async def _cleanup(self, _app: web.Application) -> None:
@@ -1299,11 +1303,15 @@ class ShimServer(DeepSeekMonitor):
             self._deepseek_idle_handle.cancel()
         if self._session and not self._session.closed:
             await self._session.close()
-        try:
-            await self._stop_deepseek_service()
-        finally:
-            if self._firefox:
-                await self._firefox.close()
+        await self._stop_deepseek_service()
+
+    def _check_deepseek_transport(self):
+        if self._firefox:
+            if self._ds.block == ds.RESTRICTED:
+                self._ds.check()
+            raise web.HTTPServiceUnavailable(
+                text="DeepSeek 普通 Firefox 模式仅监测进程，未接入自动调用通道。不会切换模型。"
+            )
 
     async def _deepseek_healthcheck(self) -> bool:
         timeout = ClientTimeout(total=1)
@@ -1315,37 +1323,23 @@ class ShimServer(DeepSeekMonitor):
             return False
 
     async def _start_deepseek_service(self) -> None:
+        self._check_deepseek_transport()
         process = self._deepseek_process
         if process is not None:
-            if (not self._firefox or self._firefox.running) and process.returncode is None and await self._deepseek_healthcheck():
+            if process.returncode is None and await self._deepseek_healthcheck():
                 return
             self._ds.notice("adapter_failed")
             await self._stop_deepseek_service()
-        if self._firefox:
-            if not await self._firefox.ensure():
-                self._ds.trip(ds.OFFLINE)
-                self._ds.check()
-            if not port_free(DEEPSEEK_PORT):
-                raise RuntimeError("Dedicated adapter port in use")
-            data = DEEPSEEK_API_KEY_FILE.parent
-            entry = data.parent / "vendor/deepseek-web-api/dist/index.js"
-            command = ["node", str(entry), "start"]
-            options = dict(cwd=entry.parent, env={"PATH": os.environ["PATH"], "HOME": str(data),
-                           "HOST": "127.0.0.1", "PORT": str(DEEPSEEK_PORT), "DS_DATA_DIR": str(data),
-                           **self._firefox.connection()})
-        else:
-            if not DEEPSEEK_RUN_SCRIPT.is_file():
-                raise RuntimeError(f"DeepSeek launcher not found: {DEEPSEEK_RUN_SCRIPT}")
-            self._reset_oversized_deepseek_sessions()
-            await self._stop_deepseek_chrome()
-            command = [str(DEEPSEEK_RUN_SCRIPT)]
-            options = {}
+        if not DEEPSEEK_RUN_SCRIPT.is_file():
+            raise RuntimeError(f"DeepSeek launcher not found: {DEEPSEEK_RUN_SCRIPT}")
+        self._reset_oversized_deepseek_sessions()
+        await self._stop_deepseek_chrome()
         DEEPSEEK_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
         self._deepseek_log_handle = DEEPSEEK_LOG_FILE.open("ab", buffering=0)
         os.fchmod(self._deepseek_log_handle.fileno(), 0o600)
         try:
             self._deepseek_process = await asyncio.create_subprocess_exec(
-                *command, **options, stdout=self._deepseek_log_handle,
+                str(DEEPSEEK_RUN_SCRIPT), stdout=self._deepseek_log_handle,
                 stderr=asyncio.subprocess.STDOUT, start_new_session=True,
             )
         except BaseException:
@@ -1711,6 +1705,7 @@ class ShimServer(DeepSeekMonitor):
         if platform:
             print(f"[shim] Platform prefix detected: [{platform}]", flush=True)
             if platform in DEEPSEEK_ROUTES:
+                self._check_deepseek_transport()
                 if not _deepseek_available():
                     raise web.HTTPServiceUnavailable(
                         text=f"DeepSeek is not available; explicit [{platform}] requests will not switch models"
@@ -4299,6 +4294,7 @@ class ShimServer(DeepSeekMonitor):
         path: str = "/v1/responses",
     ) -> web.StreamResponse:
         """Run the heavy DeepSeek compatibility service only for this request."""
+        self._check_deepseek_transport()
         api_key = _get_deepseek_api_key()
         if not api_key:
             raise web.HTTPServiceUnavailable(
@@ -9620,11 +9616,11 @@ def main(argv: list[str] | None = None) -> None:
 
     shim = ShimServer(args.settings, host=args.host)
     app = shim.app()
+    home = os.environ.get("SHIM_DS_FIREFOX_HOME", "/config/.local/share/codex-shim-v2")
+    shim._firefox = FirefoxHeartbeat(Path(home))
     if _deepseek_available():
         shim._ds = ds.DeepSeekStatus(DEEPSEEK_RUN_SCRIPT.with_name("account-restricted"))
-        if "SHIM_DS_FIREFOX_HOME" in os.environ:
-            shim._firefox = DedicatedFirefox(Path(os.environ["SHIM_DS_FIREFOX_HOME"]),
-                                              int(os.environ.get("DS_FIREFOX_PORT", "19222")))
+        configure_heartbeat_log()
         app.cleanup_ctx.append(shim._monitor_deepseek)
     web.run_app(app, host=args.host, port=args.port, handle_signals=True)
 

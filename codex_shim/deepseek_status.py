@@ -1,6 +1,5 @@
 """Local observations only. A browser token is not proof of account access."""
 import asyncio
-import os
 import logging
 from pathlib import Path
 import time
@@ -25,10 +24,9 @@ PROBE = Path(__file__).resolve().parents[1] / 'scripts' / 'deepseek-status.mjs'
 log = logging.getLogger(__name__)
 
 
-async def probe_firefox(connection=None, *, restore=False):
+async def probe_firefox():
     proc = await asyncio.create_subprocess_exec(
-        'node', str(PROBE), *(['--restore-tab'] if restore else []),
-        env={**os.environ, **connection} if connection else None, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        'node', str(PROBE), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
         try:
             data, _ = await asyncio.wait_for(proc.communicate(), 10)

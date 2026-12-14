@@ -1,94 +1,96 @@
 import asyncio
+import logging
 from pathlib import Path
-import socket
 import subprocess
 from unittest.mock import AsyncMock
 
 import pytest
-from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 
-from codex_shim import server
-from codex_shim.firefox_runtime import DedicatedFirefox
+from codex_shim import server, firefox_runtime as runtime
 
 
-@pytest.mark.parametrize('home, port', [('relative', 19222), ('/', 19222), ('/tmp/v2', 9222),
-                                        ('/tmp/v2', 65536), (str(Path.home()), 19222)])
-def test_unsafe_browser_config(home, port):
-    with pytest.raises(ValueError):
-        DedicatedFirefox(Path(home), port)
+@pytest.fixture
+def browser(tmp_path):
+    profile = tmp_path / 'profile'
+    profile.mkdir()
+    (profile / 'lock').symlink_to('localhost:+321')
+    process = tmp_path / '321'
+    process.mkdir()
+    (tmp_path / 'uptime').write_text('123 0')
+    (process / 'stat').write_text('321 (firefox) ' + '0 ' * 20)
+    (process / 'comm').write_text('firefox\n')
+    (process / 'cmdline').write_bytes(f'firefox\0--profile\0{profile}\0'.encode())
+    (process / 'status').write_text('VmRSS:\t1024 kB\n')
+    return runtime.FirefoxHeartbeat(tmp_path, proc=tmp_path)
+
+
+def test_heartbeat_intervals(browser, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=runtime.__name__)
+    clock = 0
+    monkeypatch.setattr(runtime.time, 'monotonic', lambda: clock)
+    browser.check()
+    assert browser.state == 'running' and browser.rss_kib == 1024 and browser.uptime == 123
+    (browser.proc / '321/status').write_text('VmRSS:\t2048 kB\n')
+    for clock in (30, 60, 299, 300):
+        browser.check()
+        assert browser.rss_kib == (1024 if clock == 30 else 2048)
+        assert caplog.text.count('Firefox heartbeat') == (2 if clock == 300 else 1)
+    (browser.profile / 'lock').unlink()
+    browser.check()
+    assert browser.state == 'offline' and browser.rss_kib is None
+    assert 'offline' in caplog.text
+
+
+@pytest.mark.parametrize('flag', ['--remote-debugging-port=9222', '--marionette'])
+def test_control_flags(browser, flag):
+    with (browser.proc / '321/cmdline').open('ab') as f:
+        f.write(flag.encode())
+    browser.check()
+    assert browser.state == 'unexpected_control_flags' and browser.rss_kib is None
+
+
+@pytest.mark.parametrize('name', ['comm', 'cmdline'])
+def test_stale_pid(browser, name):
+    (browser.proc / '321' / name).write_text('other')
+    browser.check()
+    assert browser.state == 'offline'
+
+
+def test_no_debug_launcher():
+    script = Path(__file__).resolve().parents[1] / 'scripts/dedicated-firefox.sh'
+    assert subprocess.run(['sh', str(script), '9222']).returncode == 2
+    assert '--remote-debugging' not in script.read_text()
 
 
 @pytest.mark.asyncio
-async def test_port_collision_does_not_attach(tmp_path):
-    with socket.socket() as listener:
-        listener.bind(('127.0.0.1', 0))
-        listener.listen()
-        browser = DedicatedFirefox(tmp_path, listener.getsockname()[1])
-        assert not await browser.ensure()
-        assert not browser.running
-        with pytest.raises(RuntimeError):
-            browser.connection()
-    assert not await browser.ensure()  # backoff
-
-
-@pytest.mark.asyncio
-async def test_dedicated_probe_restore_and_restriction(tmp_path, monkeypatch):
+@pytest.mark.parametrize('path', ['/v1/responses', '/v1/responses/compact'])
+async def test_manual_mode(browser, tmp_path, monkeypatch, path):
+    (tmp_path / "settings.json").write_text("{}")
     shim = server.ShimServer(tmp_path / 'settings.json')
-    browser = shim._firefox = DedicatedFirefox(tmp_path, 19222)
-    browser.process = type('Running', (), {'pid': 123, 'returncode': None})()
-    probe = AsyncMock(side_effect=['missing', 'missing', 'present', 'missing'])
+    shim._firefox = browser
+    probe = AsyncMock()
+    spawn = AsyncMock()
     monkeypatch.setattr(server.ds, 'probe_firefox', probe)
-    assert await shim._probe_deepseek(restore=False) == 'missing'
-    assert await shim._probe_deepseek() == 'present'
-    assert await shim._probe_deepseek() == 'missing'
-    assert [c.kwargs for c in probe.await_args_list] == [{}, {}, {'restore': True}, {}]
-    assert all(c.args == (browser.connection(),) for c in probe.await_args_list)
-    shim._ds.trip(server.ds.RESTRICTED)
-    ctx = shim._monitor_deepseek(None)
-    await anext(ctx)
-    await asyncio.sleep(.01)
-    await ctx.aclose()
-    with pytest.raises(web.HTTPForbidden):
-        await shim._acquire_deepseek_service()
-    assert probe.await_count == 4
-
-
-@pytest.mark.asyncio
-async def test_adapter_dedicated_connection(tmp_path, monkeypatch):
-    shim = server.ShimServer(tmp_path / 'settings.json')
-    browser = shim._firefox = DedicatedFirefox(tmp_path, 19222)
-    browser.process = type('Running', (), {'pid': 123, 'returncode': None})()
-    monkeypatch.setattr(server, 'DEEPSEEK_LOG_FILE', tmp_path / 'log')
-    monkeypatch.setattr(server, 'DEEPSEEK_PORT', 18766)
-    monkeypatch.setattr(server, 'port_free', lambda port: port == 18766)
-    monkeypatch.setenv('SECRET_TEST', 'private')
-    spawn = AsyncMock(return_value=type('Stopped', (), {'returncode': 77})())
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
-    shim._stop_deepseek_chrome = AsyncMock()
-    with pytest.raises(web.HTTPForbidden):
-        await shim._acquire_deepseek_service()
-    env = spawn.await_args.kwargs['env']
-    assert env['PORT'] == '18766' and env['HOST'] == '127.0.0.1'
-    assert 'SECRET_TEST' not in env and browser.connection().items() <= env.items()
-    assert shim._ds.block == server.ds.AUTH and shim._ds.login == 'unverified'
-    assert browser.running and shim._deepseek_users == 0
-    shim._stop_deepseek_chrome.assert_not_called()
-
-
-def test_tab_recovery_never_navigates_shared_or_existing_tab():
-    subprocess.run(['node', '--input-type=module', '-e', '''
-        import assert from 'node:assert/strict';
-        import {FirefoxWeb} from './scripts/deepseek-firefox.mjs';
-        const b = new FirefoxWeb(), calls = [], contexts = [];
-        b.rpc = async (method, args) => {calls.push([method,args]); return {contexts, context:'new'}};
-        await assert.rejects(b.restoreTab(), /identity mismatch/);
-        assert.equal(calls.length, 0);
-        b.dedicated = true;
-        contexts.push({userContext:'default',url:'https://chat.deepseek.com/sign_in'});
-        await b.restoreTab();
-        assert.equal(calls.length, 1);
-        contexts[0].url = 'https://example.org/';
-        await b.restoreTab();
-        assert.deepEqual(calls.at(-1), ['browsingContext.navigate',
-            {context:'new',url:'https://chat.deepseek.com/',wait:'none'}]);
-    '''], check=True, cwd=Path(__file__).resolve().parents[1], timeout=10)
+    monkeypatch.setattr(server, '_get_deepseek_api_key', lambda: 'fixture')
+    app = shim.app()
+    app.cleanup_ctx.append(shim._monitor_deepseek)
+    async with TestClient(TestServer(app)) as client:
+        headers = {'Authorization': 'Bearer fixture'}
+        assert (await client.get('/api/deepseek/status')).status == 403
+        for method, endpoint in ((client.get, 'status'), (client.post, 'recheck')):
+            response = await method('/api/deepseek/' + endpoint, headers=headers)
+            data = await response.json()
+            assert data['browser'] == 'running' and data['login'] == 'unknown'
+            assert data['transport'] == 'unavailable' and data['service'] == 'monitor_only'
+        body = {'input': '[deepseek-flash] hello', 'model': 'test'}
+        r = await client.post(path, json=body)
+        assert r.status == 503 and '未接入' in await r.text()
+        shim._ds.trip(server.ds.RESTRICTED)
+        assert (await client.post(path, json=body)).status == 403
+        assert (await client.post('/api/deepseek/recheck', headers=headers)).status == 403
+        assert (await client.get('/health')).status == 200
+    spawn.assert_not_called()
+    probe.assert_not_called()
+    assert (browser.profile / 'lock').is_symlink()

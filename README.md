@@ -54,82 +54,44 @@ local:
   benchmark section below explains how to measure your own setup against
   an explicit oracle before quoting numbers.
 
-### DeepSeek Web routing
+### V2: ordinary Firefox, local process monitoring only
 
-Use `[deepseek-flash] ` for the current Flash mode at `chat.deepseek.com`.
-`[deepseek-v4.1-flash] ` is an alias, not a pinned checkpoint. `[deepseek]`
-and `[deepseek-pro]` retain their default and expert modes. These prefixes use
-only the local Web adapter on `127.0.0.1:8766`, not a paid DeepSeek API key.
-Use Node 22+ and sign in to chat.deepseek.com in the default Firefox context.
-Enable Firefox WebDriver BiDi on loopback only (port 9222 or DS_FIREFOX_PORT).
-Keep the signed-in tab open. The adapter uses an isolated sandbox in that tab
-without navigating or closing it. It starts on demand and releases its
-BiDi session on idle shutdown. Another active controller may block startup.
-While the document remains open, a passive diagnostic observes login transitions
-and recent same-origin API categories/status codes. It sends no keepalive and
-logs only bounded metadata on a signed-out startup. Reloading clears the timeline.
-Explicit suspension notices stop requests rather than prompting a login retry.
-The Firefox adapter keeps session mappings in memory only, not in the shared
-legacy sessions.json. Stop the adapter before switching accounts and start a
-fresh Codex thread: client-supplied conversation history is separate.
-No Chrome fallback, credential export or refresh cron job is needed. If Firefox
-signs out, sign in there and wait for the local check. Reapply the vendor changes after reinstalling
-with `bash scripts/apply-deepseek-tool-recovery-patch.sh`.
+The V2 CLI does not launch or attach to Firefox, open a debug port, inspect
+pages, refresh credentials or send heartbeats to DeepSeek. The Linux monitor
+uses the profile lock and verifies process owner, name and profile argument.
+It checks every 30 seconds, samples main-process RSS every minute and logs
+state transitions plus a five-minute heartbeat. Closing the shim leaves Firefox
+running. Opening the browser is a separate manual desktop action.
 
-### V2: dedicated interactive Firefox (opt in)
+```sh
+export SHIM_DS_FIREFOX_HOME=/config/.local/share/codex-shim-v2
+# Desktop user only, skip if already running:
+sh scripts/dedicated-firefox.sh
+```
 
-Start in a separate worktree with the patched vendor distribution installed.
-Create a fresh local adapter key (never copy a browser profile or production key).
-The desktop user must have access to DISPLAY and its Xauthority file. Example:
+In another terminal in the isolated worktree, set the same home if overriding
+that default. Use a fresh local status key, never a production or browser key.
 
 ```sh
 umask 077
 mkdir -p .deepseek-web-data
 [ -e .deepseek-web-data/.api-key ] || openssl rand -hex 32 > .deepseek-web-data/.api-key
-export SHIM_DS_FIREFOX_HOME=/config/.local/share/codex-shim-v2
-export DS_FIREFOX_USER=abc DS_FIREFOX_PORT=19222 SHIM_DS_PORT=18766
 python -m codex_shim.server --host 127.0.0.1 --port 18765
 ```
 
-Use a fresh absolute directory owned by the desktop user (0700); when the shim
-runs as root it drops privileges before starting Firefox. The child has its own
-HOME, profile and environment. Both probe and adapter require the launched PID
-and profile from BiDi. Never expose the debugging port. Sign in manually in the
-new window. The status endpoint reports `browser_mode` and `browser_running`.
-The supervisor restores only a missing official tab (once per five minutes per
-process), waits for browser exit, and backs off failed starts up to five minutes.
-A blocked login is checked locally every 15 seconds while idle. There is no
-credential refresh, automatic login, task replay or production browser fallback.
-`unverified` means authentication was rejected; `absent` means a local probe
-found no login marker. Neither is evidence of a particular expiration policy.
-Stop the isolated shim with SIGTERM to close its browser. Roll back by stopping
-that instance and leaving the existing production service and profile unchanged.
-
-### DeepSeek local monitoring
-
-In shared mode the CLI checks the existing Firefox tab at startup and every five minutes when
-BiDi is idle. No navigation, model request or token refresh is performed. The
-adapter releases Firefox after 30 idle seconds; an unhealthy idle worker is
-replaced on demand, never by replaying a conversation. State transitions go to
-the shim log (`deepseek_status`); no external notification is sent.
-
-`GET /api/deepseek/status` requires the **local adapter** bearer key. For example,
-from the repository root, without putting it in command arguments:
+With the local key present, GET `/api/deepseek/status` reports `monitor_only`.
+POST `/api/deepseek/recheck` only resamples process health. Neither establishes
+login or clears a restriction. Both endpoints require the local bearer key:
 
 ```sh
 { printf 'Authorization: Bearer '; cat .deepseek-web-data/.api-key; printf '\n'; } |
-  curl -fsS -H @- http://127.0.0.1:8765/api/deepseek/status
+  curl -fsS -H @- http://127.0.0.1:18765/api/deepseek/status
 ```
 
-`last_checked` is Unix time. `present` is local evidence only. If BiDi is busy
-or unavailable, check the loopback listener and other controllers, not the
-password. An auth failure requires observing absence followed by presence; if
-both happened between probes, confirm the login manually, then use the same
-local authorization header to `POST /api/deepseek/recheck`. This only probes
-an idle browser. Verify `blocked` is null in the returned snapshot; it cannot
-clear an account restriction. The probe never sends a model request.
-An explicit suspension persists across restarts. Only after official resolution,
-stop the shim, remove `.deepseek-web-data/account-restricted` and restart it.
+`running` is not evidence of authentication. `[deepseek-flash]` and its aliases
+remain reserved: requests return 503 without a model transport, not an auth
+failure or fallback. Explicit account restrictions still take priority (403).
+The legacy BiDi adapter code below is not an active V2 CLI transport.
 
 ### DeepSeek protocol compatibility
 

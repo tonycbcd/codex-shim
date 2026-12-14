@@ -1,108 +1,85 @@
-"""Optional dedicated Firefox. All operations are serialized by the provider lock."""
-import asyncio
+"""Linux process observations only. No browser control or access to page data."""
+import logging
 import os
 from pathlib import Path
-import socket
+import re
 import time
 
-
-def port_free(port):
-    with socket.socket() as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            sock.bind(('127.0.0.1', port))
-        except OSError:
-            return False
-        return True
+log = logging.getLogger(__name__)
 
 
-class DedicatedFirefox:
-    def __init__(self, home: Path, port: int):
-        if not home.is_absolute() or home == Path('/') or not 1024 <= port <= 65535 or port == 9222:
-            raise ValueError('Dedicated Firefox requires a private absolute home and non-default port')
-        if home.resolve() != home or home in (Path.home(), Path('/config')):
-            raise ValueError('Use a separate, canonical Firefox home')
-        self.home = home
-        self.port = port
-        self.process = None
-        self.next_start = self.next_restore = 0.0
-        self.backoff = 5
+def configure_heartbeat_log():
+    if not log.hasHandlers():
+        log.addHandler(logging.StreamHandler())
+    log.setLevel(logging.INFO)
 
-    @property
-    def running(self):
-        return self.process is not None and self.process.returncode is None
 
-    def connection(self):
-        if not self.running:
-            raise RuntimeError('Dedicated Firefox unavailable')
-        return {'DS_FIREFOX_PORT': str(self.port), 'DS_EXPECTED_PROFILE': str(self.home / 'profile'),
-                'DS_EXPECTED_PID': str(self.process.pid)}
+class FirefoxHeartbeat:
+    def __init__(self, home: Path, *, proc=Path('/proc')):
+        if not home.is_absolute() or home == Path('/') or home.resolve() != home:
+            raise ValueError('Use a canonical absolute Firefox home')
+        self.profile = home / 'profile'
+        self.proc = proc
+        self.uptime = None
+        self.state = 'unknown'
+        self.checked = self.rss_kib = self.resource_checked = self.pid = None
+        self.next_log = self.next_resource = 0
 
-    async def ensure(self):
-        if self.running:
-            return True
+    def _inspect(self):
+        # Firefox's Linux lock points to host:+PID. Never follow its target.
+        match = re.search(r':\+?(\d+)$', os.readlink(self.profile / 'lock'))
+        if not match or self.profile.is_symlink():
+            return 'unknown', None
+        pid = int(match[1])
+        process = self.proc / str(pid)
+        if (process.stat().st_uid != self.profile.stat().st_uid or
+                (process / 'comm').read_text().strip() not in ('firefox', 'firefox-bin')):
+            return 'offline', None
+        args = (process / 'cmdline').read_bytes().split(b'\0')
+        if not any(a in (b'-profile', b'--profile') and b == os.fsencode(self.profile)
+                   for a, b in zip(args, args[1:])):
+            return 'offline', None
+        if any(a.lstrip(b'-').split(b'=')[0] in (b'remote-debugging-port', b'marionette') for a in args):
+            return 'unexpected_control_flags', None
+        return 'running', pid
+
+    def check(self):
         now = time.monotonic()
-        if now < self.next_start:
-            return False
-        self.next_start = now + self.backoff
-        self.backoff = min(300, self.backoff * 2)
-        if not port_free(self.port):
-            return False
-        # Never pass provider keys or the shim's home to the desktop process.
-        env = {k: os.environ[k] for k in ('DISPLAY', 'XAUTHORITY', 'WAYLAND_DISPLAY',
-               'XDG_RUNTIME_DIR', 'LANG') if k in os.environ}
-        env.update(HOME=str(self.home), PATH='/usr/bin:/bin')
-        identity = {}
-        if os.geteuid() == 0:
-            import pwd
-            try:
-                user = pwd.getpwnam(os.environ.get('DS_FIREFOX_USER', 'abc'))
-            except KeyError:
-                return False
-            if not user.pw_uid:
-                return False
-            identity = dict(user=user.pw_uid, group=user.pw_gid, extra_groups=[])
-        launcher = Path(__file__).resolve().parents[1] / 'scripts' / 'dedicated-firefox.sh'
-        self.next_restore = 0.0
-        self.process = await asyncio.create_subprocess_exec(
-            '/bin/sh', str(launcher), str(self.port), env=env, cwd='/', **identity,
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
-        for _ in range(80):
-            if not self.running:
-                return False
-            if not port_free(self.port):
-                return True  # BiDi verifies profile AND PID before accessing any tab.
-            await asyncio.sleep(.1)
-        await self.close()
-        return False
-
-    async def wait_for_check(self, blocked):
-        if not self.running:
-            await asyncio.sleep(15)
-            return
         try:
-            await asyncio.wait_for(self.process.wait(), 15 if blocked else 300)
-        except asyncio.TimeoutError:
-            pass
-
-    def can_restore(self):
-        now = time.monotonic()
-        if now < self.next_restore:
-            return False
-        self.next_restore = now + 300
-        return True
-
-    async def close(self):
-        proc = self.process
-        if self.running:
+            state, pid = self._inspect()
+        except FileNotFoundError:
+            state, pid = 'offline', None
+        except (OSError, ValueError):
+            state, pid = 'unknown', None
+        if pid != self.pid:
+            self.rss_kib = self.resource_checked = None
+            self.next_resource = 0
+        self.checked = int(time.time())
+        self.uptime = None
+        if pid:
             try:
-                proc.terminate()
-                try:
-                    await asyncio.wait_for(proc.wait(), 10)
-                except asyncio.TimeoutError:
-                    proc.kill()
-                    await proc.wait()
-            except ProcessLookupError:
-                await proc.wait()
-        self.process = None
+                fields = (self.proc / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
+                started = int(fields[19]) / os.sysconf('SC_CLK_TCK')
+                self.uptime = max(0, int(float((self.proc / 'uptime').read_text().split()[0]) - started))
+            except (OSError, ValueError, IndexError, OverflowError):
+                pass
+        if pid and now >= self.next_resource:
+            try:
+                status = (self.proc / str(pid) / 'status').read_text()
+                rss = re.search(r'^VmRSS:\s+(\d+) kB$', status, re.M)
+                self.rss_kib = int(rss[1]) if rss else None
+            except (OSError, ValueError):
+                self.rss_kib = None
+            self.resource_checked = self.checked
+            self.next_resource = now + 60
+        if state != self.state or now >= self.next_log:
+            level = logging.INFO if state == 'running' else logging.WARNING
+            log.log(level, 'Firefox heartbeat: state=%s uptime_s=%s main_rss_kib=%s',
+                    state, self.uptime, self.rss_kib)
+            self.next_log = now + 300
+        self.state, self.pid = state, pid
+
+    def snapshot(self):
+        return dict(browser_mode='manual', browser=self.state, login='unknown',
+                    last_checked=self.checked, uptime_s=self.uptime, main_rss_kib=self.rss_kib,
+                    resource_checked=self.resource_checked, transport='unavailable')
