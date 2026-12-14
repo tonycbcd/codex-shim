@@ -1,13 +1,13 @@
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from codex_shim import server
-from codex_shim.deepseek_transport import LocalResponses
+from codex_shim.deepseek_transport import LocalResponses, OfficialResponses
 from codex_shim.firefox_runtime import FirefoxHeartbeat
 
 
@@ -126,3 +126,51 @@ async def test_unready_adapter_does_not_receive_prompt(tmp_path):
             r = await client.post('/v1/responses', headers={'session_id': 'fixture'},
                                   json={'input': '[deepseek-flash] test'})
             assert r.status == 503 and shim._session_platforms == {}
+
+@pytest.mark.asyncio
+async def test_official_key_and_endpoint(tmp_path):
+    key = tmp_path / 'secret'
+    api = OfficialResponses(key)
+    assert not await api.ready()
+    key.write_text('fixture-secret\n')
+    key.chmod(0o644)
+    with pytest.raises(web.HTTPServiceUnavailable):
+        api.headers()
+    key.chmod(0o600)
+    session = AsyncMock()
+    session.post.return_value.status = 200
+    await api.send(session, {'input': 'fixture'})
+    args, kwargs = session.post.await_args
+    assert str(args[0]) == 'https://api.deepseek.com/responses'
+    assert kwargs['headers'] == {'Authorization': 'Bearer fixture-secret'}
+    assert not kwargs['allow_redirects'] and 'fixture-secret' not in repr(api)
+    key.write_text('rotated')
+    assert api.headers()['Authorization'] == 'Bearer rotated'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('prefix,model', [('deepseek', 'deepseek-flash'),
+                                        ('deepseek-v4.1-flash', 'deepseek-flash'),
+                                        ('deepseek-flash', 'deepseek-flash'),
+                                        ('deepseek-pro', 'deepseek-v4-pro')])
+async def test_official_native_response(tmp_path, monkeypatch, prefix, model):
+    api = OfficialResponses(tmp_path / 'unused')
+    ready = AsyncMock(return_value=True)
+    monkeypatch.setattr(OfficialResponses, 'ready', ready)
+    upstream = Mock(status=200, headers={'Content-Type': 'application/json'})
+    upstream.json = AsyncMock(return_value={'output': [{'type': 'reasoning', 'id': 'original'}]})
+    send = AsyncMock(return_value=upstream)
+    monkeypatch.setattr(OfficialResponses, 'send', send)
+    shim = server.ShimServer(tmp_path / 'settings', responses_transport=api)
+    async with TestClient(TestServer(shim.app())) as client:
+        body = {'input': f'[{prefix}] hello', 'stream': False, 'instructions': 'fixture'}
+        r = await client.post('/v1/responses', json=body)
+        assert r.status == 200 and await r.json() == upstream.json.return_value
+        ready.assert_awaited_once_with(model)
+        forwarded = send.await_args.args[1]
+        assert forwarded['model'] == model and forwarded['instructions'] == 'fixture'
+        assert forwarded['input'] == 'hello'
+        upstream.status = 402
+        r = await client.post('/v1/responses', json=body)
+        assert r.status == 402 and 'DeepSeek API' in await r.text()
+        assert not shim._ds.block

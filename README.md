@@ -96,6 +96,18 @@ remain reserved: requests return 503 without a model transport, not an auth
 failure or fallback. Explicit account restrictions still take priority (403).
 The legacy BiDi adapter code below is not an active V2 CLI transport.
 
+### Official DeepSeek API (V2, metered)
+
+Set `SHIM_DS_API_KEY_FILE` to an owner-only regular file (0600) containing the
+raw API key and run with `--host 127.0.0.1`. Do not set `SHIM_DS_RESPONSES_PORT`.
+Only expose this listener behind a trusted authenticated proxy. Local users can
+otherwise spend API credit. The shim reads the key per request, checks `/models`
+and sends native Responses requests to `https://api.deepseek.com/responses`.
+`[deepseek]`, `[deepseek-flash]` and `[deepseek-v4.1-flash]` use `deepseek-flash`;
+`[deepseek-pro]` uses `deepseek-v4-pro`. No Firefox or Web session is used.
+The status endpoint still uses the separate shim admin key. Ready verifies
+Flash catalog access, not credit balance or successful generation.
+
 ### Optional local Responses boundary (V2)
 
 Disabled by default. Only for a trusted, separately authorized adapter on the

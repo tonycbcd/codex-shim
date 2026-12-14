@@ -33,7 +33,7 @@ from . import router as router_module
 from . import deepseek_status as ds
 from .firefox_runtime import FirefoxHeartbeat, configure_heartbeat_log
 from .deepseek_monitor import DeepSeekMonitor
-from .deepseek_transport import LocalResponses
+from .deepseek_transport import LocalResponses, OfficialResponses
 from yarl import URL
 from .hostguard import build_allowed_hosts, host_guard_middleware
 from .settings import (
@@ -672,7 +672,10 @@ class ShimServer(DeepSeekMonitor):
         platform = explicit_platform or self._resolve_session_platform(request, None, body)
         if platform in DEEPSEEK_ROUTES and self._ds_transport:
             self._ds.check()
-            if not await self._ds_transport.ready():
+            if isinstance(self._ds_transport, OfficialResponses):
+                if not await self._ds_transport.ready(_official_model(platform)):
+                    raise web.HTTPServiceUnavailable(text="DeepSeek API model or authentication unavailable")
+            elif not await self._ds_transport.ready():
                 raise web.HTTPServiceUnavailable(text="DeepSeek local Responses adapter not ready")
         if explicit_platform:
             return self._resolve_session_platform(request, explicit_platform, body)
@@ -1289,6 +1292,8 @@ class ShimServer(DeepSeekMonitor):
 
     async def deepseek_recheck(self, request: web.Request) -> web.Response:
         self._check_deepseek_admin(request)
+        if isinstance(self._ds_transport, OfficialResponses):
+            return await self.deepseek_status(request)
         async with self._deepseek_lock:
             if self._ds.block == ds.RESTRICTED:
                 self._ds.check()
@@ -1326,7 +1331,8 @@ class ShimServer(DeepSeekMonitor):
     async def _deepseek_readiness(self):
         status = self._deepseek_snapshot()
         if self._ds_transport:
-            status.update(service="external", transport="local_responses", blocked=self._ds.block,
+            transport = "official_api" if isinstance(self._ds_transport, OfficialResponses) else "local_responses"
+            status.update(service="external", transport=transport, blocked=self._ds.block,
                           issue=self._ds.issue, ready=not self._ds.block and await self._ds_transport.ready())
         elif status["ready"]:
             status["ready"] = await self._deepseek_healthcheck()
@@ -4396,9 +4402,10 @@ class ShimServer(DeepSeekMonitor):
         """Proxy Responses traffic through the vendored codeproxy adapter."""
         requested = str(body.get("model") or "").lower()
         platform = next((key for key, model in DEEPSEEK_ROUTES.items() if model == requested), "deepseek")
-        ds_model = DEEPSEEK_ROUTES[platform]
+        official = isinstance(self._ds_transport, OfficialResponses)
+        ds_model = _official_model(platform) if official else DEEPSEEK_ROUTES[platform]
         source_tag = f"[{platform}]"
-        forwarded_body = _sanitize_deepseek_body(body)
+        forwarded_body = dict(body) if official else _sanitize_deepseek_body(body)
         forwarded_body["model"] = ds_model
         forwarded_body["stream"] = body.get("stream", True)
 
@@ -4412,6 +4419,10 @@ class ShimServer(DeepSeekMonitor):
             f"elapsed={time.time() - t0:.2f}s model={ds_model}",
             flush=True,
         )
+        if official and upstream.status >= 400:
+            upstream.close()
+            return web.json_response({"error": {"message": f"DeepSeek API failed ({upstream.status})"}},
+                                     status=upstream.status)
         if upstream.status >= 400:
             try:
                 detail = await upstream.json(content_type=None)
@@ -4441,6 +4452,8 @@ class ShimServer(DeepSeekMonitor):
                 raise web.HTTPBadGateway(text="DeepSeek Web invalid response") from None
             finally:
                 upstream.close()
+            if official:
+                return web.json_response(payload)
             event = _sanitize_deepseek_completed_payload(
                 {"type": "response.completed", "response": payload}, source_tag)
             if event["type"] != "response.completed":
@@ -4473,6 +4486,14 @@ class ShimServer(DeepSeekMonitor):
                 if not isinstance(payload, dict):
                     break
                 kind = payload.get("type")
+                if official:
+                    if isinstance(payload.get("response"), dict):
+                        response_id = payload["response"].get("id") or response_id
+                    await _write_sse(downstream, payload)
+                    if kind in {"response.completed", "response.failed", "response.incomplete", "error"}:
+                        terminal = True
+                        break
+                    continue
                 if kind in ("error", "response.failed"):
                     obj = payload.get("response") if kind == "response.failed" else payload
                     error = obj.get("error", obj) if isinstance(obj, dict) else None
@@ -4506,6 +4527,8 @@ class ShimServer(DeepSeekMonitor):
         finally:
             upstream.close()
         if not terminal:
+            if official:
+                failure_code, failure = "deepseek_api_stream", "DeepSeek API stream interrupted"
             print(f"[shim] {failure}", flush=True)
             await _write_sse(downstream, {
                 "type": "response.failed",
@@ -6219,6 +6242,10 @@ def _chatgpt_source_tag(model: str | None) -> str:
 def _claude_source_tag(model: str | None) -> str:
     normalized = str(model or "").strip() or DEFAULT_CLAUDE_GATEWAY_MODEL
     return f"[{normalized}]"
+
+
+def _official_model(platform: str) -> str:
+    return DEEPSEEK_MODEL_FLASH if platform == "deepseek" else DEEPSEEK_ROUTES[platform]
 
 
 def _deepseek_available() -> bool:
@@ -9341,11 +9368,16 @@ def main(argv: list[str] | None = None) -> None:
                                           DEEPSEEK_API_KEY_FILE.parent)
     if transport and (not _deepseek_available() or URL(transport.origin).port == args.port):
         parser.error("A separate local adapter port and local status key are required")
+    if key_path := os.environ.get("SHIM_DS_API_KEY_FILE"):
+        if transport or args.host != "127.0.0.1":
+            parser.error("DeepSeek API requires loopback and no local adapter")
+        transport = OfficialResponses(Path(key_path))
     shim = ShimServer(args.settings, host=args.host, responses_transport=transport)
     app = shim.app()
     home = os.environ.get("SHIM_DS_FIREFOX_HOME", "/config/.local/share/codex-shim-v2")
-    shim._firefox = FirefoxHeartbeat(Path(home))
-    if _deepseek_available():
+    if not isinstance(transport, OfficialResponses):
+        shim._firefox = FirefoxHeartbeat(Path(home))
+    if shim._firefox and _deepseek_available():
         shim._ds = ds.DeepSeekStatus(DEEPSEEK_RUN_SCRIPT.with_name("account-restricted"))
         configure_heartbeat_log()
         app.cleanup_ctx.append(shim._monitor_deepseek)
