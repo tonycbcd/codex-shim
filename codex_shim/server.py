@@ -33,6 +33,8 @@ from . import router as router_module
 from . import deepseek_status as ds
 from .firefox_runtime import FirefoxHeartbeat, configure_heartbeat_log
 from .deepseek_monitor import DeepSeekMonitor
+from .deepseek_transport import LocalResponses
+from yarl import URL
 from .hostguard import build_allowed_hosts, host_guard_middleware
 from .settings import (
     CHATGPT_MODEL_SLUG,
@@ -642,7 +644,8 @@ def _add_claude_execution_guidance_anthropic(
 
 
 class ShimServer(DeepSeekMonitor):
-    def __init__(self, settings_path: Path = DEFAULT_SETTINGS, host: str = DEFAULT_HOST):
+    def __init__(self, settings_path: Path = DEFAULT_SETTINGS, host: str = DEFAULT_HOST,
+                 *, responses_transport: LocalResponses | None = None):
        self.settings = ModelSettings(settings_path)
        self.host = host
        self.timeout = ClientTimeout(total=None, sock_connect=30, sock_read=None)
@@ -652,6 +655,7 @@ class ShimServer(DeepSeekMonitor):
        self._chatgpt_auth_lock = asyncio.Lock()
        self._ds = ds.DeepSeekStatus()
        self._firefox: FirefoxHeartbeat | None = None
+       self._ds_transport = responses_transport
        self._deepseek_users = 0
        self._deepseek_process: asyncio.subprocess.Process | None = None
        self._deepseek_log_handle: Any | None = None
@@ -662,6 +666,17 @@ class ShimServer(DeepSeekMonitor):
        self._grok_log_handle: Any | None = None
        self._session_platforms: dict[str, str] = {}
        self._session_costs: dict[str, dict[str, Any]] = {}
+
+    async def _select_ready_platform(self, request, explicit_platform, body):
+        # Check a new selection before committing it, and sticky follow-ups before sending.
+        platform = explicit_platform or self._resolve_session_platform(request, None, body)
+        if platform in DEEPSEEK_ROUTES and self._ds_transport:
+            self._ds.check()
+            if not await self._ds_transport.ready():
+                raise web.HTTPServiceUnavailable(text="DeepSeek local Responses adapter not ready")
+        if explicit_platform:
+            return self._resolve_session_platform(request, explicit_platform, body)
+        return platform
 
     def _resolve_session_platform(
         self,
@@ -1306,12 +1321,21 @@ class ShimServer(DeepSeekMonitor):
 
     async def deepseek_status(self, request: web.Request) -> web.Response:
         self._check_deepseek_admin(request)
-        return web.json_response(self._deepseek_snapshot(), headers={"Cache-Control": "no-store"})
+        return web.json_response(await self._deepseek_readiness(), headers={"Cache-Control": "no-store"})
+
+    async def _deepseek_readiness(self):
+        status = self._deepseek_snapshot()
+        if self._ds_transport:
+            status.update(service="external", transport="local_responses", blocked=self._ds.block,
+                          issue=self._ds.issue, ready=not self._ds.block and await self._ds_transport.ready())
+        elif status["ready"]:
+            status["ready"] = await self._deepseek_healthcheck()
+        return status
 
     async def deepseek_ready(self, request: web.Request) -> web.Response:
         self._check_deepseek_admin(request)
-        status = self._deepseek_snapshot()
-        ready = status["ready"] and await self._deepseek_healthcheck()
+        status = await self._deepseek_readiness()
+        ready = status["ready"]
         reason = None if ready else status["blocked"] or status["issue"] or "adapter_not_ready"
         return web.json_response({"ready": ready, "reason": reason}, status=200 if ready else 503,
                                  headers={"Cache-Control": "no-store"})
@@ -1324,6 +1348,9 @@ class ShimServer(DeepSeekMonitor):
         await self._stop_deepseek_service()
 
     def _check_deepseek_transport(self):
+        if self._ds_transport:
+            self._ds.check()
+            return
         if self._firefox:
             if self._ds.block == ds.RESTRICTED:
                 self._ds.check()
@@ -1716,7 +1743,7 @@ class ShimServer(DeepSeekMonitor):
         # first_platform is an explicit per-request routing decision and must
         # override prefixes retained in older conversation history.
         explicit_platform = requested_platform or prefix_platform or header_platform or None
-        platform = self._resolve_session_platform(request, explicit_platform, body)
+        platform = await self._select_ready_platform(request, explicit_platform, body)
         if platform not in DEEPSEEK_ROUTES:
             body = await self._maybe_apply_auto_router(body)
         body = self._normalize_explicit_platform_model(body, explicit_platform)
@@ -1724,7 +1751,7 @@ class ShimServer(DeepSeekMonitor):
             print(f"[shim] Platform prefix detected: [{platform}]", flush=True)
             if platform in DEEPSEEK_ROUTES:
                 self._check_deepseek_transport()
-                if not _deepseek_available():
+                if not self._ds_transport and not _deepseek_available():
                     raise web.HTTPServiceUnavailable(
                         text=f"DeepSeek is not available; explicit [{platform}] requests will not switch models"
                     )
@@ -1866,7 +1893,7 @@ class ShimServer(DeepSeekMonitor):
         requested_platform = str(body.pop("first_platform", "") or "").strip().lower()
         header_platform = _prime_loopback_platform(request)
         explicit_platform = requested_platform or prefix_platform or header_platform or None
-        platform = self._resolve_session_platform(request, explicit_platform, body)
+        platform = await self._select_ready_platform(request, explicit_platform, body)
         if platform in DEEPSEEK_ROUTES:
             compact_body = _compact_request_body(body, DEEPSEEK_ROUTES[platform])
             response = await self._deepseek_passthrough(request, compact_body, "/v1/responses")
@@ -4311,28 +4338,20 @@ class ShimServer(DeepSeekMonitor):
         body: dict[str, Any],
         path: str = "/v1/responses",
     ) -> web.StreamResponse:
-        """Run the heavy DeepSeek compatibility service only for this request."""
+        """Lease only the managed adapter; external transports own their lifecycle."""
         self._check_deepseek_transport()
-        api_key = _get_deepseek_api_key()
-        if not api_key:
-            raise web.HTTPServiceUnavailable(
-                text=(
-                    "Local DeepSeek Web adapter credential missing; explicit DeepSeek requests "
-                    "will not switch models"
-                )
-            )
-
-        try:
-            await self._acquire_deepseek_service()
-        except (web.HTTPForbidden, web.HTTPServiceUnavailable):
-            raise
-        except Exception as exc:
-            raise web.HTTPServiceUnavailable(
-                text=(
-                    f"DeepSeek startup failed: {exc}; explicit DeepSeek requests "
-                    "will not switch models"
-                )
-            )
+        managed = self._ds_transport is None
+        if managed:
+            if not _get_deepseek_api_key():
+                raise web.HTTPServiceUnavailable(text="Local DeepSeek Web adapter credential missing")
+            try:
+                await self._acquire_deepseek_service()
+            except (web.HTTPForbidden, web.HTTPServiceUnavailable):
+                raise
+            except Exception:
+                raise web.HTTPServiceUnavailable(
+                    text="DeepSeek startup failed; explicit DeepSeek requests will not switch models"
+                ) from None
 
         session = ClientSession(timeout=ClientTimeout(total=180, sock_connect=5, sock_read=155))
         task = asyncio.create_task(self._deepseek_passthrough_running(request, body, session, path=path))
@@ -4347,7 +4366,8 @@ class ShimServer(DeepSeekMonitor):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             await session.close()
-            await asyncio.shield(self._release_deepseek_service())
+            if managed:
+                await asyncio.shield(self._release_deepseek_service())
 
     async def _deepseek_passthrough_running(
         self,
@@ -4363,298 +4383,7 @@ class ShimServer(DeepSeekMonitor):
         returning standard OpenAI ``tool_calls`` deltas. Tools must therefore
         be preserved here rather than stripped.
         """
-        api_key = _get_deepseek_api_key()
-        if not api_key:
-            raise web.HTTPServiceUnavailable(
-                text=(
-                    "Local DeepSeek Web adapter credential missing; explicit DeepSeek requests "
-                    "will not switch models"
-                )
-            )
-
-        # DeepSeek protocol conversion is centralized in the vendored
-        # @codeproxy/core adapter exposed by deepseek-web-api's /v1/responses
-        # route. Keep the older in-process Chat->Responses implementation below
-        # temporarily as unreachable rollback context while the migration is
-        # exercised by the full regression suite.
-        return await self._deepseek_codeproxy_responses(
-            request,
-            body,
-            session,
-            api_key=api_key,
-        )
-
-        use_pro = str(body.get("model") or "").lower() == DEEPSEEK_MODEL_PRO
-        ds_model = DEEPSEEK_MODEL_PRO if use_pro else DEEPSEEK_MODEL_STANDARD
-        source_tag = "[deepseek-pro]" if use_pro else "[deepseek]"
-
-        tools = body.get("tools")
-        if tools:
-            print(
-                f"[shim] DeepSeek: forwarding {len(tools)} tools through compatibility parser",
-                flush=True,
-            )
-
-        # Convert to chat completions format
-        forwarded_body = _sanitize_deepseek_body(body)
-        project_hint = _deepseek_codegraph_project_hint(body)
-        chat_body = responses_to_chat(forwarded_body, ds_model)
-        chat_body["stream"] = body.get("stream", True)
-
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
-
-        del path  # Reserved for parity with other passthrough handlers.
-        url = f"{DEEPSEEK_API_BASE}/v1/chat/completions"
-        t0 = time.time()
-
-        import asyncio as _asyncio
-        try:
-            upstream = await _asyncio.wait_for(
-                session.post(url, json=chat_body, headers=headers),
-                timeout=120,
-            )
-        except _asyncio.TimeoutError:
-            raise web.HTTPGatewayTimeout(
-                text=(
-                    "DeepSeek timed out after 120 seconds; explicit DeepSeek requests "
-                    "will not switch models"
-                )
-            )
-        except Exception as e:
-            raise web.HTTPBadGateway(
-                text=(
-                    f"DeepSeek connection error: {e}; explicit DeepSeek requests "
-                    "will not switch models"
-                )
-            )
-
-        t1 = time.time()
-        print(f"[shim] DeepSeek status={upstream.status} elapsed={t1-t0:.2f}s model={ds_model}", flush=True)
-
-        if upstream.status >= 400:
-            err_text = await upstream.text()
-            raise web.HTTPBadGateway(
-                text=(
-                    f"DeepSeek upstream error ({upstream.status}): {err_text[:500]}; "
-                    "explicit DeepSeek requests will not switch models"
-                )
-            )
-
-        # Handle streaming response
-        if chat_body.get("stream"):
-            lines_iter = _sse_lines(upstream)
-            try:
-                first_line = await anext(lines_iter)
-            except StopAsyncIteration:
-                first_line = "[DONE]"
-
-            early_failure = _deepseek_stream_failure(first_line)
-            if early_failure:
-                upstream.release()
-                raise web.HTTPBadGateway(
-                    text=(
-                        f"DeepSeek ended before usable output: {early_failure}; "
-                        "explicit DeepSeek requests will not switch models"
-                    )
-                )
-
-            response = _sse_response()
-            await response.prepare(request)
-
-            model_name = "deepseek-pro" if use_pro else "deepseek"
-            tool_types = _build_tool_types(body)
-            tool_schemas = self._deepseek_tool_schemas(body)
-            state = ResponsesStreamState(
-                model_name,
-                tool_types,
-                usage_finalizer=lambda usage, charge_key: self._attach_usage_cost(
-                    request,
-                    usage,
-                    model_name=model_name,
-                    provider="deepseek",
-                    charge_key=charge_key,
-                ) or usage,
-            )
-
-            chunk_count = 0
-            source_injected = False
-            recovered_tool_index = 10000
-            try:
-                await state.start(response)
-                line = first_line
-                while True:
-                    if line == "[DONE]":
-                        print(f"[shim] DeepSeek stream done, chunks={chunk_count} content_len={len(state.message_text)}", flush=True)
-                        break
-                    try:
-                        chunk = json.loads(line)
-                    except json.JSONDecodeError:
-                        chunk = {}
-                    chunk_count += 1
-                    if isinstance(chunk.get("error"), dict):
-                        error_message = str(
-                            chunk["error"].get("message")
-                            or "DeepSeek Web returned an empty error"
-                        )
-                        print(
-                            f"[shim] DeepSeek upstream stream error: {error_message}",
-                            flush=True,
-                        )
-                        await state.write_chat_delta(
-                            response,
-                            {
-                                "choices": [
-                                    {
-                                        "delta": {
-                                            "content": (
-                                                "[deepseek] DeepSeek Web failed: "
-                                                f"{error_message}. Please retry this turn."
-                                            )
-                                        },
-                                        "finish_reason": "stop",
-                                    }
-                                ]
-                            },
-                        )
-                        break
-
-                    # Extract delta content
-                    choices = chunk.get("choices") or []
-                    delta = choices[0].get("delta") or {} if choices else {}
-                    content = delta.get("content") or ""
-
-                    # Never expose DeepSeek's malformed XML tool protocol to
-                    # Codex. The compatibility service normally converts it
-                    # into standard tool_calls; this is a final safety net for
-                    # incomplete or previously unseen tag variants.
-                    if content and self._is_malformed_tool_call(content):
-                        existing_calls = delta.get("tool_calls")
-                        recovered_calls = (
-                            [] if isinstance(existing_calls, list) and existing_calls
-                            else self._recover_deepseek_tool_calls(content)
-                        )
-                        print(
-                            f"[shim] DeepSeek: suppressed malformed tool XML ({len(content)} chars), "
-                            f"recovered_calls={len(recovered_calls)}",
-                            flush=True,
-                        )
-                        delta["content"] = ""
-                        if recovered_calls:
-                            for recovered_call in recovered_calls:
-                                recovered_call["index"] = recovered_tool_index
-                                recovered_tool_index += 1
-                            delta["tool_calls"] = recovered_calls
-                        content = ""
-
-                    if delta.get("tool_calls"):
-                        self._sanitize_deepseek_delta_tool_calls(
-                            delta,
-                            tool_schemas,
-                            project_hint,
-                        )
-
-                    # Inject source tag before first content.
-                    if content and not source_injected:
-                        source_injected = True
-                        delta["content"] = f"{source_tag} {content}"
-
-                    if choices:
-                        await state.write_chat_delta(response, chunk)
-                    try:
-                        line = await anext(lines_iter)
-                    except StopAsyncIteration:
-                        break
-
-                await state.finish(response)
-            except Exception as e:
-                print(f"[shim] DeepSeek stream error: {e}", flush=True)
-            finally:
-                upstream.release()
-
-            return response
-
-        # Handle non-streaming response
-        payload = await upstream.json(content_type=None)
-        choices = payload.get("choices") or []
-        content = ""
-        upstream_tool_calls: list[dict[str, Any]] = []
-        if choices:
-            message = choices[0].get("message") or {}
-            content = message.get("content") or ""
-            if isinstance(message.get("tool_calls"), list):
-                upstream_tool_calls = message["tool_calls"]
-        if content and not upstream_tool_calls and self._is_malformed_tool_call(content):
-            recovered_calls = self._recover_deepseek_tool_calls(content)
-            if recovered_calls:
-                print(
-                    f"[shim] Recovered {len(recovered_calls)} malformed DeepSeek "
-                    "tool call(s) from non-stream response",
-                    flush=True,
-                )
-                upstream_tool_calls = recovered_calls
-                content = ""
-
-        # Build Responses API format response
-        response_id = f"resp_{uuid.uuid4().hex[:24]}"
-        output: list[dict[str, Any]] = []
-        tool_schemas = self._deepseek_tool_schemas(body)
-        for index, call in enumerate(upstream_tool_calls):
-            if not isinstance(call, dict):
-                continue
-            function = call.get("function")
-            if not isinstance(function, dict):
-                continue
-            name = function.get("name")
-            arguments = function.get("arguments")
-            if not isinstance(name, str) or not name or not isinstance(arguments, str):
-                continue
-            normalized = {"tool_calls": [call]}
-            self._sanitize_deepseek_delta_tool_calls(
-                normalized,
-                tool_schemas,
-                project_hint,
-            )
-            sanitized_call = normalized["tool_calls"][0]
-            sanitized_function = sanitized_call.get("function") or function
-            call_id = str(call.get("id") or f"call_{uuid.uuid4().hex[:24]}")
-            output.append(
-                {
-                    "type": "function_call",
-                    "id": f"fc_{uuid.uuid4().hex[:24]}",
-                    "status": "completed",
-                    "call_id": call_id,
-                    "name": sanitized_function["name"],
-                    "arguments": sanitized_function["arguments"],
-                }
-            )
-        if content or not output:
-            output.append(
-                {
-                    "type": "message",
-                    "id": f"msg_{uuid.uuid4().hex[:24]}",
-                    "status": "completed",
-                    "role": "assistant",
-                    "content": [
-                        {
-                            "type": "output_text",
-                            "text": f"{source_tag} {content}",
-                        }
-                    ],
-                }
-            )
-        result = {
-            "id": response_id,
-            "object": "response",
-            "created_at": int(time.time()),
-            "status": "completed",
-            "model": "deepseek-pro" if use_pro else "deepseek",
-            "output": output,
-            "usage": payload.get("usage", {}),
-        }
-        return web.json_response(result)
+        return await self._deepseek_codeproxy_responses(request, body, session)
 
     async def _deepseek_codeproxy_responses(
         self,
@@ -4662,7 +4391,7 @@ class ShimServer(DeepSeekMonitor):
         body: dict[str, Any],
         session: ClientSession,
         *,
-        api_key: str,
+        api_key: str | None = None,
     ) -> web.StreamResponse:
         """Proxy Responses traffic through the vendored codeproxy adapter."""
         requested = str(body.get("model") or "").lower()
@@ -4673,34 +4402,10 @@ class ShimServer(DeepSeekMonitor):
         forwarded_body["model"] = ds_model
         forwarded_body["stream"] = body.get("stream", True)
 
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
-        url = f"{DEEPSEEK_API_BASE}/v1/responses"
+        transport = self._ds_transport or LocalResponses(
+            DEEPSEEK_API_BASE, _get_deepseek_api_key if api_key is None else lambda: api_key)
         t0 = time.time()
-
-        import asyncio as _asyncio
-
-        try:
-            upstream = await _asyncio.wait_for(
-                session.post(url, json=forwarded_body, headers=headers),
-                timeout=155,
-            )
-        except _asyncio.TimeoutError:
-            raise web.HTTPGatewayTimeout(
-                text=(
-                    "DeepSeek timed out waiting for response headers; explicit DeepSeek "
-                    "requests will not switch models"
-                )
-            )
-        except Exception as exc:
-            raise web.HTTPBadGateway(
-                text=(
-                    f"DeepSeek connection error: {exc}; explicit DeepSeek "
-                    "requests will not switch models"
-                )
-            )
+        upstream = await transport.send(session, forwarded_body)
 
         print(
             f"[shim] DeepSeek codeproxy status={upstream.status} "
@@ -9632,7 +9337,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     args = parser.parse_args(argv)
 
-    shim = ShimServer(args.settings, host=args.host)
+    transport = LocalResponses.configured(os.environ.get("SHIM_DS_RESPONSES_PORT"),
+                                          DEEPSEEK_API_KEY_FILE.parent)
+    if transport and (not _deepseek_available() or URL(transport.origin).port == args.port):
+        parser.error("A separate local adapter port and local status key are required")
+    shim = ShimServer(args.settings, host=args.host, responses_transport=transport)
     app = shim.app()
     home = os.environ.get("SHIM_DS_FIREFOX_HOME", "/config/.local/share/codex-shim-v2")
     shim._firefox = FirefoxHeartbeat(Path(home))

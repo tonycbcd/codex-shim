@@ -96,6 +96,19 @@ remain reserved: requests return 503 without a model transport, not an auth
 failure or fallback. Explicit account restrictions still take priority (403).
 The legacy BiDi adapter code below is not an active V2 CLI transport.
 
+### Optional local Responses boundary (V2)
+
+Disabled by default. Only for a trusted, separately authorized adapter on the
+same host. This repository does not supply a free Web authorization mechanism.
+Set `SHIM_DS_RESPONSES_PORT` to the adapter's loopback port, distinct from the
+shim. Store a dedicated local bearer secret in `.deepseek-web-data/.responses-key`
+(owner only, mode 0600, no symlink); never use browser credentials. Keep the
+existing `.api-key` separate for shim status. The adapter receives prompts and
+tool data. It must return JSON `{"ready":true}` to authenticated GET `/ready`
+and implement POST `/v1/responses` (JSON or SSE). Redirects are rejected.
+No Firefox access is required. Unset the port and restart V2 for monitor-only
+mode. Run `python -m pytest tests/test_deepseek_transport.py` for offline checks.
+
 ### DeepSeek protocol compatibility
 
 DeepSeek uses the vendored `@codeproxy/core` Responses API adapter rather than
