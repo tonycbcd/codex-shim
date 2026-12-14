@@ -1,5 +1,6 @@
 """Local observations only. A browser token is not proof of account access."""
 import asyncio
+import os
 import logging
 from pathlib import Path
 import time
@@ -16,7 +17,7 @@ BROWSER_ERRORS = {BUSY: 'busy', OFFLINE: 'offline'}
 MESSAGES = {
     BUSY: 'Firefox 控制会话不可用，请检查其他控制器或残留会话，等待本地复检。',
     OFFLINE: 'Firefox 调试连接不可用，请检查本机调试端口，等待本地复检。',
-    AUTH: 'DeepSeek Web 登录已失效，请重新登录并等待本地检查。',
+    AUTH: 'DeepSeek Web 认证未通过，请检查专用或当前 Firefox 的登录状态和官网提示。',
     MISSING: '请在 Firefox 普通窗口打开 chat.deepseek.com 并保持标签页开启。',
     RESTRICTED: 'DeepSeek Web 账号受限，已停止请求，请查看官网通知或联系官方支持。',
 }
@@ -24,9 +25,10 @@ PROBE = Path(__file__).resolve().parents[1] / 'scripts' / 'deepseek-status.mjs'
 log = logging.getLogger(__name__)
 
 
-async def probe_firefox():
+async def probe_firefox(connection=None, *, restore=False):
     proc = await asyncio.create_subprocess_exec(
-        'node', str(PROBE), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        'node', str(PROBE), *(['--restore-tab'] if restore else []),
+        env={**os.environ, **connection} if connection else None, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
         try:
             data, _ = await asyncio.wait_for(proc.communicate(), 10)
@@ -73,7 +75,7 @@ class DeepSeekStatus:
             self.browser = BROWSER_ERRORS[code]
             self.login = 'unknown'
         if code == AUTH:
-            self.login = 'expired'
+            self.login = 'unverified'
         if code == MISSING:
             self.browser = 'tab_missing'
             self.login = 'unknown'

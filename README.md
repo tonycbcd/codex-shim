@@ -76,9 +76,38 @@ No Chrome fallback, credential export or refresh cron job is needed. If Firefox
 signs out, sign in there and wait for the local check. Reapply the vendor changes after reinstalling
 with `bash scripts/apply-deepseek-tool-recovery-patch.sh`.
 
+### V2: dedicated interactive Firefox (opt in)
+
+Start in a separate worktree with the patched vendor distribution installed.
+Create a fresh local adapter key (never copy a browser profile or production key).
+The desktop user must have access to DISPLAY and its Xauthority file. Example:
+
+```sh
+umask 077
+mkdir -p .deepseek-web-data
+[ -e .deepseek-web-data/.api-key ] || openssl rand -hex 32 > .deepseek-web-data/.api-key
+export SHIM_DS_FIREFOX_HOME=/config/.local/share/codex-shim-v2
+export DS_FIREFOX_USER=abc DS_FIREFOX_PORT=19222 SHIM_DS_PORT=18766
+python -m codex_shim.server --host 127.0.0.1 --port 18765
+```
+
+Use a fresh absolute directory owned by the desktop user (0700); when the shim
+runs as root it drops privileges before starting Firefox. The child has its own
+HOME, profile and environment. Both probe and adapter require the launched PID
+and profile from BiDi. Never expose the debugging port. Sign in manually in the
+new window. The status endpoint reports `browser_mode` and `browser_running`.
+The supervisor restores only a missing official tab (once per five minutes per
+process), waits for browser exit, and backs off failed starts up to five minutes.
+A blocked login is checked locally every 15 seconds while idle. There is no
+credential refresh, automatic login, task replay or production browser fallback.
+`unverified` means authentication was rejected; `absent` means a local probe
+found no login marker. Neither is evidence of a particular expiration policy.
+Stop the isolated shim with SIGTERM to close its browser. Roll back by stopping
+that instance and leaving the existing production service and profile unchanged.
+
 ### DeepSeek local monitoring
 
-The CLI checks the existing Firefox tab at startup and every five minutes when
+In shared mode the CLI checks the existing Firefox tab at startup and every five minutes when
 BiDi is idle. No navigation, model request or token refresh is performed. The
 adapter releases Firefox after 30 idle seconds; an unhealthy idle worker is
 replaced on demand, never by replaying a conversation. State transitions go to

@@ -104,8 +104,22 @@ export class FirefoxWeb {
             ws.onopen = () => { clearTimeout(timer); resolve(); };
             ws.onerror = () => { clearTimeout(timer); reject(new Error('Firefox unavailable')); };
         });
-        await this.rpc('session.new', {capabilities: {}}, 3000);
+        const session = await this.rpc('session.new', {capabilities: {}}, 3000);
         this.connected = true;
+        const {DS_EXPECTED_PROFILE: profile, DS_EXPECTED_PID: pid} = process.env;
+        if ((profile || pid) && (!profile || !pid || session?.capabilities?.['moz:profile'] !== profile ||
+                session?.capabilities?.['moz:processID'] !== Number(pid))) {
+            throw Error('Firefox identity mismatch');
+        }
+        this.dedicated = Boolean(profile && pid);
+    }
+    async restoreTab() {
+        if (!this.dedicated) throw Error('Firefox identity mismatch');
+        const {contexts} = await this.rpc('browsingContext.getTree', {maxDepth: 0});
+        const tabs = contexts.filter(c => c.userContext === 'default');
+        if (tabs.some(c => c.url.startsWith(origin + '/'))) return;
+        const {context} = await this.rpc('browsingContext.create', {type: 'tab'});
+        await this.rpc('browsingContext.navigate', {context, url: origin + '/', wait: 'none'});
     }
     async rpc(method, params, ms = 10000) {
         if (this.ws?.readyState !== WebSocket.OPEN) throw Error('Firefox disconnected');
