@@ -94,3 +94,38 @@ async def test_manual_mode(browser, tmp_path, monkeypatch, path):
     spawn.assert_not_called()
     probe.assert_not_called()
     assert (browser.profile / 'lock').is_symlink()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('endpoint', ['responses', 'responses/compact'])
+async def test_failed_choice_does_not_replace_session(browser, tmp_path, monkeypatch, endpoint):
+    shim = server.ShimServer(tmp_path / 'settings.json')
+    shim._firefox = browser
+    shim._session_platforms['existing'] = 'kimi'
+    monkeypatch.setattr(server, '_get_deepseek_api_key', lambda: 'fixture')
+    async with TestClient(TestServer(shim.app())) as client:
+        for sid in ['existing', 'new']:
+            r = await client.post('/v1/' + endpoint, headers={'session_id': sid},
+                                  json={'input': '[deepseek-flash] test', 'stream': True})
+            assert r.status == 503
+            assert shim._session_platforms == {'existing': 'kimi'}
+
+
+@pytest.mark.asyncio
+async def test_readiness_never_inferred_from_browser(browser, tmp_path, monkeypatch):
+    shim = server.ShimServer(tmp_path / 'settings.json')
+    shim._firefox = browser
+    monkeypatch.setattr(server, '_get_deepseek_api_key', lambda: 'fixture')
+    path = '/api/deepseek/ready'
+    headers = {'Authorization': 'Bearer fixture'}
+    async with TestClient(TestServer(shim.app())) as client:
+        assert (await client.get(path)).status == 403
+        for restricted in [False, True]:
+            if restricted:
+                shim._ds.trip(server.ds.RESTRICTED)
+            browser.check()
+            r = await client.get(path, headers=headers)
+            assert r.status == 503 and r.headers['Cache-Control'] == 'no-store'
+            assert await r.json() == {'ready': False, 'reason': server.ds.RESTRICTED if restricted
+                                      else 'deepseek_transport_unavailable'}
+            assert (await (await client.get('/api/deepseek/status', headers=headers)).json())['ready'] is False

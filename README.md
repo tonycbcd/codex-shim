@@ -88,7 +88,10 @@ login or clears a restriction. Both endpoints require the local bearer key:
   curl -fsS -H @- http://127.0.0.1:18765/api/deepseek/status
 ```
 
-`running` is not evidence of authentication. `[deepseek-flash]` and its aliases
+Use authenticated GET `/api/deepseek/ready` for routing checks, not `/health`.
+The latter only checks the shim. Manual mode returns HTTP 503 with `ready: false`
+and a reason, without sending prompts. A rejected DeepSeek selection leaves the
+previous session route intact. `running` is not evidence of authentication. `[deepseek-flash]` and its aliases
 remain reserved: requests return 503 without a model transport, not an auth
 failure or fallback. Explicit account restrictions still take priority (403).
 The legacy BiDi adapter code below is not an active V2 CLI transport.

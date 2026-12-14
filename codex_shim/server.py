@@ -683,6 +683,9 @@ class ShimServer(DeepSeekMonitor):
         """
         session_id = self._extract_session_id(request, body)
         if explicit_platform:
+            # Reject an unavailable route before mutating or evicting session entries.
+            if explicit_platform in DEEPSEEK_ROUTES:
+                self._check_deepseek_transport()
             if session_id:
                 if (
                     session_id not in self._session_platforms
@@ -1249,6 +1252,7 @@ class ShimServer(DeepSeekMonitor):
         )
         app.router.add_get("/health", self.health)
         app.router.add_get("/api/deepseek/status", self.deepseek_status)
+        app.router.add_get("/api/deepseek/ready", self.deepseek_ready)
         app.router.add_post("/api/deepseek/recheck", self.deepseek_recheck)
         app.router.add_get("/v1/models", self.models)
         app.router.add_post("/v1/chat/completions", self.chat_completions)
@@ -1285,8 +1289,7 @@ class ShimServer(DeepSeekMonitor):
             self._ds.observe(state, manual=True)
         return await self.deepseek_status(request)
 
-    async def deepseek_status(self, request: web.Request) -> web.Response:
-        self._check_deepseek_admin(request)
+    def _deepseek_snapshot(self):
         process = self._deepseek_process
         service = "idle" if process is None else "running" if process.returncode is None else "failed"
         if self._ds.issue == "adapter_failed":
@@ -1296,7 +1299,22 @@ class ShimServer(DeepSeekMonitor):
             status.update(self._firefox.snapshot(), service="monitor_only")
             if self._ds.block != ds.RESTRICTED:
                 status.update(blocked="deepseek_transport_unavailable", issue="deepseek_transport_unavailable")
-        return web.json_response(status, headers={"Cache-Control": "no-store"})
+        # An idle worker or a Firefox process alone cannot establish readiness.
+        status["ready"] = (not self._firefox and not status["blocked"] and
+                           service == "running" and status["login"] == "present")
+        return status
+
+    async def deepseek_status(self, request: web.Request) -> web.Response:
+        self._check_deepseek_admin(request)
+        return web.json_response(self._deepseek_snapshot(), headers={"Cache-Control": "no-store"})
+
+    async def deepseek_ready(self, request: web.Request) -> web.Response:
+        self._check_deepseek_admin(request)
+        status = self._deepseek_snapshot()
+        ready = status["ready"] and await self._deepseek_healthcheck()
+        reason = None if ready else status["blocked"] or status["issue"] or "adapter_not_ready"
+        return web.json_response({"ready": ready, "reason": reason}, status=200 if ready else 503,
+                                 headers={"Cache-Control": "no-store"})
 
     async def _cleanup(self, _app: web.Application) -> None:
         if self._deepseek_idle_handle:
