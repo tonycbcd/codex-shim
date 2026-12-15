@@ -53,11 +53,17 @@ async function turn({models, prompt, deadline}) {
   if (!editor() || editor().innerText.trim() || visible('model-response,user-query').length) return {error:'draft'};
   const input = editor();
   input.focus();
-  if (!document.execCommand('insertText', false, prompt)) return {error:'input'};
+  // Firefox drops newlines on bulk insert into Quill. Keep one paragraph per line.
+  const expected = prompt.replace(/\r\n?/g, '\n');
+  for (const [i, line] of expected.split('\n').entries()) {
+    if (i && !document.execCommand('insertParagraph')) return {error:'input'};
+    if (line && !document.execCommand('insertText', false, line)) return {error:'input'};
+  }
   const send = await wait(() => visible('button.send-button,button[aria-label="Send message" i],button[aria-label="发送消息"],button[aria-label="Send" i],button[aria-label="发送"]').find(el => !el.disabled && el.getAttribute('aria-disabled') !== 'true')).catch(() => null);
   if (!send) return {error:'send'};
   if (Date.now() >= deadline) return {error:'timeout'};
-  if (input !== editor() || input.innerText.trim() !== prompt.trim() || !temporaryOn() || visible('model-response,user-query').length) return {error:'input'};
+  const actual = input.children.length ? Array.from(input.children, el => el.textContent).join('\n') : input.textContent;
+  if (input !== editor() || actual !== expected || !temporaryOn() || visible('model-response,user-query').length) return {error:'input'};
   if (!useDefault && (!picker() || !matches[model].test(label(picker())))) return {error:'model_unavailable'};
   send.click();
   return wait(() => {
