@@ -1,3 +1,4 @@
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from codex_shim import server
 
@@ -51,3 +52,25 @@ async def test_paired_firefox(monkeypatch, tmp_path):
 def test_fenced_web_model():
     body, route = server._check_and_strip_platform_prefix({'input': '```\n[Gemini-Web-Pro] hi\n```'})
     assert route == 'gemini-web-pro' and body['input'] == 'hi'
+
+
+async def test_unpaired_proxy_never_uses_api(monkeypatch, tmp_path):
+    monkeypatch.delenv('SHIM_GEMINI_FIREFOX_KEY_FILE', raising=False)
+    monkeypatch.setenv('SHIM_GEMINI_WEB_MANUAL', 'proxy')
+    monkeypatch.setenv('SHIM_GEMINI_WEB_AUTO', '1')
+    monkeypatch.setenv('GEMINI_API_KEY', 'fake')
+    settings = tmp_path / 'settings.json'
+    settings.write_text('{"customModels": []}')
+    shim = server.ShimServer(settings, host='0.0.0.0')
+    shim._ds_proxy_ip = '172.17.0.1'
+    monkeypatch.setattr(server.web.Request, 'remote', shim._ds_proxy_ip)
+    async with TestClient(TestServer(shim.app())) as client:
+        for suffix in ('pro', 'flash', 'auto'):
+            mode = 'gemini-web-' + suffix
+            with pytest.raises(server.web.HTTPBadRequest):
+                shim._gemini_route(mode)
+            for path in ('/v1/responses', '/v1/responses/compact'):
+                response = await client.post(path, json={'stream': True, 'input': [
+                    {'role':'user','content':'[gemini] old'},
+                    {'role':'user','content':f'[{mode}] hello'}]})
+                assert response.status == 503 and 'Firefox' in await response.text()
