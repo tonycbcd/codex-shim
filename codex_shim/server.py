@@ -34,7 +34,8 @@ from . import deepseek_status as ds
 from .firefox_runtime import FirefoxHeartbeat, configure_heartbeat_log
 from .deepseek_monitor import DeepSeekMonitor
 from .deepseek_tools import CodexTools
-from . import guest_progress, guest_agent
+from . import guest_progress, guest_agent, gemini_firefox
+from .gemini_guest import guest_prompt
 from .deepseek_transport import LocalResponses, OfficialResponses, read_key
 from .gemini import GeminiCalls, quota_message
 from yarl import URL
@@ -684,6 +685,8 @@ class ShimServer(DeepSeekMonitor):
        self._gemini_calls = GeminiCalls()
        self._web_pending = {}
        self._web_auto = os.getenv('SHIM_GEMINI_WEB_AUTO') == '1'
+       key_file = os.getenv('SHIM_GEMINI_FIREFOX_KEY_FILE')
+       self._firefox = gemini_firefox.Bridge(Path(key_file).read_text().strip()) if key_file else None
        self._guest_slots = asyncio.Semaphore(4)
        self._web_enabled = os.getenv('SHIM_GEMINI_WEB_MANUAL') == '1' and host == '127.0.0.1'
        self._web_remote = os.getenv('SHIM_GEMINI_WEB_MANUAL') == 'proxy'
@@ -693,9 +696,16 @@ class ShimServer(DeepSeekMonitor):
     async def _select_ready_platform(self, request, explicit_platform, body):
         # Check a new selection before committing it, and sticky follow-ups before sending.
         platform = explicit_platform or self._resolve_session_platform(request, None, body)
-        if platform == 'gemini-web':
+        if gemini_firefox.is_web(platform):
+            if platform not in gemini_firefox.ROUTES and platform != 'gemini-web-guest':
+                raise web.HTTPBadRequest(text='Unknown Gemini Web mode')
+            if platform != 'gemini-web' and not self._web_auto:
+                raise web.HTTPServiceUnavailable(text='Gemini Web automatic mode disabled')
             if not self._web_base(request):
                 raise web.HTTPServiceUnavailable(text='Gemini Web manual bridge disabled')
+            if platform in gemini_firefox.ROUTES and (platform != 'gemini-web' or self._firefox):
+                if not self._firefox or self._firefox.socket is None:
+                    raise web.HTTPServiceUnavailable(text='Firefox Gemini 扩展未连接')
             return platform  # Never stick a manual turn to a provider session.
         if _is_gemini(platform) and not re.fullmatch(r'gemini(?:-[a-z0-9][a-z0-9._-]{0,119})?', platform):
             raise web.HTTPBadRequest(text='Invalid Gemini model name')
@@ -1307,6 +1317,8 @@ class ShimServer(DeepSeekMonitor):
             client_max_size=64 * 1024 * 1024,
             middlewares=[host_guard_middleware(allowed_hosts)],
         )
+        if self._firefox and self._web_auto:
+            app.router.add_get('/local/gemini-firefox', self._firefox.connect)
         if not self._web_auto and self._web_remote and self._ds_proxy_ip:
             app.router.add_get('/v1/gemini-web/{ticket}', self._web_review)
             app.router.add_post('/v1/gemini-web/{ticket}', self._web_review)
@@ -1795,8 +1807,8 @@ class ShimServer(DeepSeekMonitor):
         # override prefixes retained in older conversation history.
         explicit_platform = requested_platform or prefix_platform or header_platform or None
         platform = await self._select_ready_platform(request, explicit_platform, body)
-        if platform == 'gemini-web':
-            return await self._web_turn(request, body)
+        if gemini_firefox.is_web(platform):
+            return await self._web_turn(request, body, platform)
         if platform not in DEEPSEEK_ROUTES and not _is_gemini(platform):
             body = await self._maybe_apply_auto_router(body)
         body = self._normalize_explicit_platform_model(body, explicit_platform)
@@ -1947,7 +1959,7 @@ class ShimServer(DeepSeekMonitor):
         header_platform = _prime_loopback_platform(request)
         explicit_platform = requested_platform or prefix_platform or header_platform or None
         platform = await self._select_ready_platform(request, explicit_platform, body)
-        if platform == 'gemini-web':
+        if gemini_firefox.is_web(platform):
             raise web.HTTPBadRequest(text='Gemini Web does not support compaction')
         if platform in DEEPSEEK_ROUTES:
             compact_body = _compact_request_body(body, DEEPSEEK_ROUTES[platform])
@@ -3534,7 +3546,7 @@ class ShimServer(DeepSeekMonitor):
 
     def _gemini_route(self, platform="gemini") -> ShimModel:
         """Build a temporary ShimModel for Gemini. Raises 503 if no API key."""
-        if platform == 'gemini-web':
+        if gemini_firefox.is_web(platform):
             raise web.HTTPBadRequest(text='Gemini Web is not an API model')
         api_key = _get_gemini_api_key()
         if not api_key:
@@ -3606,18 +3618,21 @@ class ShimServer(DeepSeekMonitor):
                     pass
                 await proc.wait()
 
-    async def _guest_turn(self, request, prompt, agent=None):
-        if self._guest_slots.locked():
-            raise web.HTTPTooManyRequests(text='Gemini Web 匿名请求繁忙，请稍后重试。')
-        async with self._guest_slots:
+    async def _guest_turn(self, request, platform, prompt, agent=None):
+        bridge = self._firefox if platform in gemini_firefox.ROUTES else None
+        slots = bridge.slots if bridge else self._guest_slots
+        if slots.locked():
+            raise web.HTTPTooManyRequests(text='Gemini Web 请求繁忙，请稍后重试。')
+        async with slots:
             response = _sse_response()
-            state = ResponsesStreamState('gemini-web')
+            state = ResponsesStreamState(platform)
             await response.prepare(request)
             await state.start(response)
             try:
                 answer = await _await_with_sse_heartbeats(
+                    bridge.answer(platform, agent.prompt if agent else guest_prompt(prompt)) if bridge else
                     self._guest_answer(agent.prompt, agent=True) if agent else self._guest_answer(prompt),
-                    response, timeout=75, interval=5)
+                    response, timeout=180 if bridge else 75, interval=5)
                 if agent:
                     try:
                         answer = agent.decode(answer)
@@ -3628,8 +3643,9 @@ class ShimServer(DeepSeekMonitor):
             except (OSError, RuntimeError, UnicodeError, KeyError) as exc:
                 failed = state._response('failed')
                 failed['error'] = {'code': 'gemini_web_failed', 'message': (
-                    'Gemini Web 匿名请求超时' if isinstance(exc, TimeoutError)
-                    else 'Gemini Web 匿名问答不可用，未切换至付费 API。')}
+                    str(exc) if isinstance(exc, gemini_firefox.BridgeError) else
+                    'Gemini Web 请求超时' if isinstance(exc, TimeoutError)
+                    else 'Gemini Web 问答不可用，未切换至付费 API。')}
                 await _write_sse(response, {'type': 'response.failed', 'response': failed})
             else:
                 if isinstance(answer, tuple):
@@ -3644,7 +3660,7 @@ class ShimServer(DeepSeekMonitor):
                 await state.finish(response)
             return response
 
-    async def _web_turn(self, request, body):
+    async def _web_turn(self, request, body, platform):
         items = body.get('input')
         if not body.get('stream'):
             raise web.HTTPBadRequest(text='Gemini Web requires stream=true')
@@ -3685,14 +3701,14 @@ class ShimServer(DeepSeekMonitor):
                     raise web.HTTPBadRequest(text=str(exc)) from None
                 except (ValueError, TypeError):
                     raise web.HTTPBadRequest(text='Invalid Gemini agent history') from None
-                return await self._guest_turn(request, prompt, agent)
+                return await self._guest_turn(request, platform, prompt, agent)
             if guest_progress.requested(prompt):
                 if receipt and receipt != 'sandbox_denied':
                     prompt += '\nCodex 当前目录只读快照（非实时监控）: ' + receipt + '。请用中文报告完成比例和失败数，不推断运行状态。'
                 else:
                     tool = guest_progress.command(body) if receipt is None else None
                     response = _sse_response()
-                    state = ResponsesStreamState('gemini-web', tool_types={'exec': 'custom'})
+                    state = ResponsesStreamState(platform, tool_types={'exec': 'custom'})
                     await response.prepare(request)
                     await state.start(response)
                     if tool:
@@ -3708,7 +3724,7 @@ class ShimServer(DeepSeekMonitor):
                         await state._text_delta(response, reason)
                     await state.finish(response)
                     return response
-            return await self._guest_turn(request, prompt)
+            return await self._guest_turn(request, platform, prompt)
         # Reserve without awaiting: a backlog on the proxy must not block loopback.
         if sum(origin == base for _, _, origin in self._web_pending.values()) >= _WEB_PENDING_PER_BASE:
             raise web.HTTPTooManyRequests(text='Gemini Web 人工问答已满，请完成待回复的问题后重试。')
@@ -3716,12 +3732,12 @@ class ShimServer(DeepSeekMonitor):
         future = asyncio.get_running_loop().create_future()
         self._web_pending[ticket] = prompt, future, base
         response = _sse_response()
-        state = ResponsesStreamState('gemini-web')
+        state = ResponsesStreamState(platform)
         try:
             await response.prepare(request)
             await state.start(response)
             # codex exec buffers text deltas until the message item is closed.
-            notice = ResponsesStreamState('gemini-web')
+            notice = ResponsesStreamState(platform)
             await notice._text_delta(response, f'Gemini Web 正在等待人工回复。请在 5 分钟内打开 {base}/gemini-web/{ticket} 粘贴答案。若要自动检查任务进度或执行命令，请取消本轮并使用 [gemini]（付费 API）。')
             await notice._close_message(response)
             state.next_output_index = notice.next_output_index
@@ -6502,10 +6518,10 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
 
     def strip_request_prefixes(text: str) -> tuple[str, str | None]:
         # Codex can paste the entire manual handoff as a Markdown code block.
-        fenced = re.fullmatch(r'```[ \t]*\r?\n[ \t]*\[gemini-web\][ \t]+(.+?)\r?\n```',
+        fenced = re.fullmatch(r'```[ \t]*\r?\n[ \t]*\[(gemini-web(?:-[a-z0-9._-]+)?)\][ \t]+(.+?)\r?\n```',
                               text.strip(), re.I | re.S)
-        if fenced and '```' not in fenced[1]:
-            return fenced[1], 'gemini-web'
+        if fenced and '```' not in fenced[2]:
+            return fenced[2], fenced[1].lower()
 
         stripped, platform = strip_all_leading_prefixes(text)
         if platform:
@@ -6552,7 +6568,7 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
             # Handle string content
             if isinstance(content, str):
                 stripped, platform = strip_request_prefixes(content)
-                if platform == 'gemini-web' and i != latest_user:
+                if gemini_firefox.is_web(platform) and i != latest_user:
                     return body, None
                 if platform:
                     new_body = dict(body)
@@ -6572,7 +6588,7 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
                     if not text:
                         continue
                     stripped, platform = strip_request_prefixes(str(text))
-                    if platform == 'gemini-web' and i != latest_user:
+                    if gemini_firefox.is_web(platform) and i != latest_user:
                         return body, None
                     if platform:
                         new_body = dict(body)
