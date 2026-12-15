@@ -61,6 +61,10 @@ class Bridge:
             result = await future
         finally:
             self.pending = None
+        if result.get('error') == 'draft':
+            raise BridgeError('Gemini 输入框已有草稿，未发送。请先保存并移走草稿')
+        if result.get('error') in ('no_picker', 'model_unavailable'):
+            raise BridgeError('当前 Gemini 网页没有可选的指定模型，未发送，也未切换账号或模型')
         if result.get('error') == 'quota':
             raise BridgeError('Gemini 网页额度已用尽，请在网页查看恢复时间')
         if result.get('model') not in ROUTES[platform]:

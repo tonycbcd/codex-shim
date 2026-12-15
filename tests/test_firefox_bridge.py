@@ -36,7 +36,7 @@ async def test_paired_firefox(monkeypatch, tmp_path):
             assert (await ask('gemini-web')).status == 429
             await ws.send_json({'id':job['id'], 'model':models[0], 'text':'synthetic answer'})
             assert 'response.completed' in await r.text()
-        for failure in [{'model':'flash','text':'wrong'}, {'error':'quota'}]:
+        for failure in [{'model':'flash','text':'wrong'}, {'error':'quota'}, {'error':'draft'}, {'error':'no_picker'}, {'error':'model_unavailable'}]:
             r = await ask('gemini-web-pro')
             job = await ws.receive_json(timeout=2)
             await ws.send_json(dict(failure, id=job['id']))
