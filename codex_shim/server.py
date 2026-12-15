@@ -6368,6 +6368,12 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
         return head + remaining, last_platform
 
     def strip_request_prefixes(text: str) -> tuple[str, str | None]:
+        # Codex can paste the entire manual handoff as a Markdown code block.
+        fenced = re.fullmatch(r'```[ \t]*\r?\n[ \t]*\[gemini-web\][ \t]+(.+?)\r?\n```',
+                              text.strip(), re.I | re.S)
+        if fenced and '```' not in fenced[1]:
+            return fenced[1], 'gemini-web'
+
         stripped, platform = strip_all_leading_prefixes(text)
         if platform:
             return stripped, platform
@@ -6400,16 +6406,21 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
     # reverse order so a newer explicit prefix switches the remembered session
     # platform, even when later synthetic/unprefixed user items are appended.
     if isinstance(input_data, list):
+        latest_user = None
         for i in range(len(input_data) - 1, -1, -1):
             item = input_data[i]
             if not isinstance(item, dict):
                 continue
             if item.get("role") != "user":
                 continue
+            if latest_user is None:
+                latest_user = i
             content = item.get("content")
             # Handle string content
             if isinstance(content, str):
                 stripped, platform = strip_request_prefixes(content)
+                if platform == 'gemini-web' and i != latest_user:
+                    return body, None
                 if platform:
                     new_body = dict(body)
                     new_input = list(input_data)
@@ -6428,6 +6439,8 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
                     if not text:
                         continue
                     stripped, platform = strip_request_prefixes(str(text))
+                    if platform == 'gemini-web' and i != latest_user:
+                        return body, None
                     if platform:
                         new_body = dict(body)
                         new_input = list(input_data)

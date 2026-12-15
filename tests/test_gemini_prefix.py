@@ -497,15 +497,36 @@ async def test_gemini_stream_lifecycle(scenario, attempts, success, monkeypatch,
     assert events.count('response.failed') == int(not success)
 
 
-async def test_manual_web_ticket(monkeypatch, tmp_path):
+@pytest.mark.parametrize('text', [
+    'example:\n```\n[gemini-web] example\n```',
+    '```text\n[gemini-web] example\n```',
+    '```\n[gemini-web] example\n```\n```\nmore\n```',
+    '```\n[gemini-web] example\n```\nmore',
+])
+def test_web_examples_do_not_route(text):
+    body = {'input': text}
+    assert srv._check_and_strip_platform_prefix(body) == (body, None)
+
+
+@pytest.mark.parametrize('content', ['[gemini-web] old', [{'type': 'input_text', 'text': '```\n[gemini-web] old\n```'}]])
+def test_web_history_does_not_route(content):
+    body = {'input': [{'role': 'user', 'content': content}, {'role': 'user', 'content': 'new'}]}
+    assert srv._check_and_strip_platform_prefix(body) == (body, None)
+
+
+@pytest.mark.parametrize('message', [
+    '[gemini-web] <test>',
+    [{'type': 'input_text', 'text': '```\n[gemini-web] <test>\n```\n'}],
+])
+async def test_manual_web_ticket(monkeypatch, tmp_path, message):
     import re
     monkeypatch.setenv('SHIM_GEMINI_WEB_MANUAL', '1')
     settings = tmp_path / 'settings.json'
     settings.write_text('{"customModels": []}')
     shim = srv.ShimServer(settings, host='127.0.0.1')
-    body = {'model': 'gpt-5', 'stream': True, 'input': [
+    body = {'model': 'us-anthropic-claude-opus-5', 'stream': True, 'input': [
         {'role': 'user', 'content': 'private history'},
-        {'role': 'user', 'content': '[gemini-web] <test>'}]}
+        {'role': 'user', 'content': message}]}
     async with TestClient(TestServer(shim.app())) as client:
         r = await client.post('/v1/responses', json=body)
         assert r.status == 200
