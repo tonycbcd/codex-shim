@@ -218,3 +218,20 @@ async def test_explicit_model_early_stream_error_uses_failed_terminal(monkeypatc
     assert failed[0]["response"]["output"] == []
     assert "SECRET-STREAM" not in text
     assert calls == ["gpt-6.1-terra"]
+
+
+def test_astra_invalid_reasoning_recovery_is_selective():
+    items = [{'type': 'reasoning', 'encrypted_content': 'abcd-foreign-1234'},
+             {'type': 'reasoning', 'encrypted_content': 'valid'},
+             {'type': 'compaction', 'encrypted_content': 'opaque'},
+             {'type': 'custom_tool_call', 'name': 'exec', 'call_id': 'x'},
+             {'type': 'custom_tool_call_output', 'call_id': 'x', 'output': 'ok'},
+             {'role': 'user', 'content': 'hello'}]
+    body = {'model': 'gpt-6.3-astra', 'input': items}
+    error = json.dumps({'error': {'message': 'The encrypted content abcd...1234 could not be verified. '
+                                  'Reason: Encrypted content could not be decrypted or parsed.'}})
+    assert srv._recover_encrypted_history(body, error) == dict(body, input=items[1:])
+    assert len(body['input']) == 6
+    assert srv._recover_encrypted_history(body, 'bad request') is None
+    assert srv._recover_encrypted_history(body, error.replace('abcd', 'zzzz')) is None
+    assert srv._recover_encrypted_history(body, '{"error":{"code":"invalid_encrypted_content"}}')['input'] == items[2:]

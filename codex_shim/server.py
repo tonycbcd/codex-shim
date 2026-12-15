@@ -2363,6 +2363,7 @@ class ShimServer(DeepSeekMonitor):
 
         timed_out = False
         model_idx = 0
+        recovered_history = False
         auth_refresh_attempted = False
         try_model = models_to_try[0]  # Initialize for type checker
         while model_idx < len(models_to_try):
@@ -2439,6 +2440,13 @@ class ShimServer(DeepSeekMonitor):
                     break
                 if upstream.status >= 400:
                     err_text = await upstream.text()
+                    if upstream.status == 400 and not recovered_history and attempt + 1 < max_retries:
+                        repaired = _recover_encrypted_history(forwarded, err_text)
+                        if repaired is not None:
+                            recovered_history = True
+                            forwarded = repaired
+                            print('[shim] Retrying same model without rejected reasoning', flush=True)
+                            continue
                     print(f"\n{'='*60}", flush=True)
                     print(f"[shim] ⚠️  ChatGPT FAILED (status {upstream.status}) for {try_model}", flush=True)
                     print(f"[shim] Error: {err_text[:150]}", flush=True)
@@ -5073,6 +5081,7 @@ class ShimServer(DeepSeekMonitor):
         capacity_fallbacks_added = False
 
         model_idx = 0
+        recovered_history = False
         auth_refresh_attempted = False
         while model_idx < len(models_to_try):
             try_model = models_to_try[model_idx]
@@ -5132,6 +5141,13 @@ class ShimServer(DeepSeekMonitor):
                     break
                 if upstream.status >= 400:
                     err_text = await upstream.text()
+                    if upstream.status == 400 and not recovered_history and attempt + 1 < max_retries:
+                        repaired = _recover_encrypted_history(forwarded, err_text)
+                        if repaired is not None:
+                            recovered_history = True
+                            forwarded = repaired
+                            print('[shim] Retrying same model without rejected reasoning', flush=True)
+                            continue
                     # Check for "at capacity" error and add limited fallback models (up to gpt-5.3-codex)
                     if "at capacity" in err_text.lower() and not capacity_fallbacks_added and upstream_model is None:
                         capacity_fallbacks_added = True
@@ -7514,6 +7530,35 @@ def _sanitize_chatgpt_passthrough_value(value: Any) -> Any:
             output.pop("content", None)
         return output
     return value
+
+
+def _recover_encrypted_history(body, error_text):
+    """Retry only an explicit decryption rejection, never discard compaction."""
+    try:
+        payload = json.loads(error_text)
+    except ValueError:
+        return None
+    error = payload.get('error') if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return None
+    message = str(error.get('message', ''))
+    if (error.get('code') != 'invalid_encrypted_content' and
+            'encrypted content could not be decrypted or parsed' not in message.lower()):
+        return None
+    items = body.get('input')
+    if not isinstance(items, list):
+        return None
+    hint = re.search(r'encrypted content (\S+?)\.\.\.(\S+) could not', message, re.I)
+    def rejected(item):
+        if not isinstance(item, dict) or item.get('type') != 'reasoning':
+            return False
+        data = item.get('encrypted_content')
+        return isinstance(data, str) and bool(data) and (
+            not hint or (data.startswith(hint[1]) and data.endswith(hint[2])))
+    kept = [item for item in items if not rejected(item)]
+    if kept and len(kept) < len(items):
+        return dict(body, input=kept)
+    return None
 
 
 def _has_shim_encrypted_content(value: dict[str, Any]) -> bool:
