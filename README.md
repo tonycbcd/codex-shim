@@ -1325,9 +1325,12 @@ Codex Desktop is a trademark of OpenAI. This project is unaffiliated.
 ### Experimental Gemini Web coding
 
 With the paired Firefox bridge, automatic Web mode and `SHIM_GEMINI_WEB_CODING=1`,
-use a single explicit scope per task. For example:
+use a single explicit scope per task. An unscoped request like `帮我检查当前项目的问题，修改代码并运行测试`
+gets a local scope reminder. Restate the task using the Chinese form below
+(backticks required, verification optional) or JSON. Both authorize sharing:
 
 ```text
+[gemini-web] 允许共享并修改 `calc.py`、`test_calc.py`，运行 `pytest -q`。修复加法并补测试。
 [gemini-web] /code {"share":true,"edit":["calc.py"],"verify":"python3 -m py_compile calc.py"} Fix the addition bug, then check syntax.
 ```
 

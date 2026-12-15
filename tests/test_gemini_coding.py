@@ -162,3 +162,37 @@ def test_code_new_javascript():
         gc.CodeTurn(cmd, BODY, preflight + [step(action, 'ok')]).decode(tool('patch', patch=patch))
     with pytest.raises(InvalidTurn):
         gc.CodeTurn(cmd.replace('true', 'false'), BODY, [])
+
+
+NATURAL = '允许共享并修改 `calc.py`、`test_calc.py`，运行 `pytest -q`。修复加法并补测试。'
+
+
+def test_natural_scope_is_explicit():
+    notice = gc.coding_turn('帮我检查当前项目的问题，修改代码并运行测试', BODY, [])
+    assert '允许共享并修改' in notice.local and not hasattr(notice, 'prompt')
+    for prompt in ['不要修改代码', '如何修改代码？', '/agent {} 修改代码', '你好']:
+        assert gc.coding_turn(prompt, BODY, []) is None
+    for prompt in ['允许共享并修改所有文件', NATURAL.replace('calc.py', '../out')]:
+        with pytest.raises(InvalidTurn):
+            gc.coding_turn(prompt, BODY, [])
+    assert not gc.coding_turn('允许共享并修改 `a.py`。修复错误', BODY, []).verify
+
+
+def test_natural_two_files_and_recovery():
+    steps = []
+    def turn():
+        return gc.coding_turn(NATURAL, BODY, steps)
+    for path in ['calc.py', 'test_calc.py', 'calc.py']:
+        read = turn().decode(tool('read', path=path))
+        steps.append(step(read, 'old' + '"' * 3400))
+        patch = UPDATE.replace('calc.py', path).replace('new', 'n' * 3400)
+        steps.append(step(turn().decode(tool('patch', patch=patch)), 'ok'))
+        if path == 'test_calc.py' or len(steps) == 7:
+            verify = turn().decode(tool('verify'))
+            assert verify[2]['cmd'] == 'pytest -q'
+            steps.append(step(verify, 'exit code 1' if len(steps) == 4 else 'exit code 0'))
+    assert len(steps) == 8 and len(turn().prompt) <= 32000
+    assert '[omitted]' in turn().prompt and 'exit code 0' in turn().prompt
+    assert set(turn().allowed) == {'finish'}
+    steps[-1] = step(verify, 'user rejected command')
+    assert '已停止' in turn().local

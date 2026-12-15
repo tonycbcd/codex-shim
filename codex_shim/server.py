@@ -3697,16 +3697,16 @@ class ShimServer(DeepSeekMonitor):
         if self._web_auto:
             coding = (platform == 'gemini-web' and self._gemini_firefox
                       and os.getenv('SHIM_GEMINI_WEB_CODING') == '1')
-            explicit_code = prompt.startswith('/code ')
+            explicit_code = prompt.startswith(('/code ', gemini_coding.CONSENT))
             if explicit_code and not coding:
                 raise web.HTTPBadRequest(text='Gemini Web coding is not enabled for this route')
-            if coding and (explicit_code or gemini_coding.requested(prompt, body)):
+            if coding:
                 try:
-                    turn = gemini_coding.CodeTurn if explicit_code else gemini_coding.RustTurn
-                    agent = turn(prompt, body, steps)
+                    agent = gemini_coding.coding_turn(prompt, body, steps)
                 except (ValueError, TypeError):
                     raise web.HTTPBadRequest(text='Invalid Gemini coding scope, tools or history') from None
-                return await self._guest_turn(request, platform, prompt, agent)
+                if agent is not None:
+                    return await self._guest_turn(request, platform, prompt, agent)
             if prompt.startswith('/agent ') or steps:
                 try:
                     guest_agent.check(prompt.startswith('/agent '))
