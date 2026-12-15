@@ -2363,7 +2363,7 @@ class ShimServer(DeepSeekMonitor):
 
         timed_out = False
         model_idx = 0
-        recovered_history = False
+        history_retries = 0
         auth_refresh_attempted = False
         try_model = models_to_try[0]  # Initialize for type checker
         while model_idx < len(models_to_try):
@@ -2440,12 +2440,13 @@ class ShimServer(DeepSeekMonitor):
                     break
                 if upstream.status >= 400:
                     err_text = await upstream.text()
-                    if upstream.status == 400 and not recovered_history and attempt + 1 < max_retries:
-                        repaired = _recover_encrypted_history(forwarded, err_text)
+                    if upstream.status == 400 and history_retries < 2 and attempt + 1 < max_retries:
+                        repaired = _recover_encrypted_history(
+                            forwarded, err_text, repeated=history_retries > 0)
                         if repaired is not None:
-                            recovered_history = True
+                            history_retries += 1
                             forwarded = repaired
-                            print('[shim] Retrying same model without rejected reasoning', flush=True)
+                            print(f'[shim] Retrying same model after reasoning rejection ({history_retries}/2)', flush=True)
                             continue
                     print(f"\n{'='*60}", flush=True)
                     print(f"[shim] ⚠️  ChatGPT FAILED (status {upstream.status}) for {try_model}", flush=True)
@@ -5081,7 +5082,7 @@ class ShimServer(DeepSeekMonitor):
         capacity_fallbacks_added = False
 
         model_idx = 0
-        recovered_history = False
+        history_retries = 0
         auth_refresh_attempted = False
         while model_idx < len(models_to_try):
             try_model = models_to_try[model_idx]
@@ -5141,12 +5142,13 @@ class ShimServer(DeepSeekMonitor):
                     break
                 if upstream.status >= 400:
                     err_text = await upstream.text()
-                    if upstream.status == 400 and not recovered_history and attempt + 1 < max_retries:
-                        repaired = _recover_encrypted_history(forwarded, err_text)
+                    if upstream.status == 400 and history_retries < 2 and attempt + 1 < max_retries:
+                        repaired = _recover_encrypted_history(
+                            forwarded, err_text, repeated=history_retries > 0)
                         if repaired is not None:
-                            recovered_history = True
+                            history_retries += 1
                             forwarded = repaired
-                            print('[shim] Retrying same model without rejected reasoning', flush=True)
+                            print(f'[shim] Retrying same model after reasoning rejection ({history_retries}/2)', flush=True)
                             continue
                     # Check for "at capacity" error and add limited fallback models (up to gpt-5.3-codex)
                     if "at capacity" in err_text.lower() and not capacity_fallbacks_added and upstream_model is None:
@@ -7532,7 +7534,7 @@ def _sanitize_chatgpt_passthrough_value(value: Any) -> Any:
     return value
 
 
-def _recover_encrypted_history(body, error_text):
+def _recover_encrypted_history(body, error_text, *, repeated=False):
     """Retry only an explicit decryption rejection, never discard compaction."""
     try:
         payload = json.loads(error_text)
@@ -7556,6 +7558,12 @@ def _recover_encrypted_history(body, error_text):
         return isinstance(data, str) and bool(data) and (
             not hint or (data.startswith(hint[1]) and data.endswith(hint[2])))
     kept = [item for item in items if not rejected(item)]
+    # Upstream reports only the first bad item. If a second *matching*
+    # rejection follows, drop remaining opaque reasoning in one bounded pass.
+    if repeated and len(kept) < len(items):
+        kept = [item for item in kept if not (
+            isinstance(item, dict) and item.get('type') == 'reasoning'
+            and isinstance(item.get('encrypted_content'), str) and item['encrypted_content'])]
     if kept and len(kept) < len(items):
         return dict(body, input=kept)
     return None

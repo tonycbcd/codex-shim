@@ -235,3 +235,21 @@ def test_astra_invalid_reasoning_recovery_is_selective():
     assert srv._recover_encrypted_history(body, 'bad request') is None
     assert srv._recover_encrypted_history(body, error.replace('abcd', 'zzzz')) is None
     assert srv._recover_encrypted_history(body, '{"error":{"code":"invalid_encrypted_content"}}')['input'] == items[2:]
+
+
+def test_astra_repeated_decryption_failure_preserves_visible_history():
+    visible = [{'role': 'user', 'content': 'remember'},
+               {'type': 'compaction', 'encrypted_content': 'opaque'},
+               {'type': 'reasoning', 'summary': []},
+               {'type': 'custom_tool_call', 'call_id': 'x', 'name': 'exec'},
+               {'type': 'custom_tool_call_output', 'call_id': 'x', 'output': 'ok'}]
+    body = {'model': 'gpt-6.3-astra', 'input': visible + [
+        {'type': 'reasoning', 'encrypted_content': f'bad!-reasoning-{i:04d}'} for i in range(6)]}
+    def error(i):
+        return json.dumps({'error': {'code': 'invalid_encrypted_content',
+            'message': f'The encrypted content bad!...{i:04d} could not be verified.'}})
+    first = srv._recover_encrypted_history(body, error(0))
+    assert len(first['input']) == len(visible) + 5
+    assert srv._recover_encrypted_history(first, error(0), repeated=True) is None
+    assert srv._recover_encrypted_history(first, 'unrelated', repeated=True) is None
+    assert srv._recover_encrypted_history(first, error(1), repeated=True) == dict(body, input=visible)
