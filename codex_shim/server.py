@@ -136,6 +136,7 @@ def _get_xai_api_key() -> str:
 # Gemini official API configuration (OpenAI-compatible endpoint)
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
 GEMINI_DEFAULT_MODEL = "gemini-3.6-flash"
+_GEMINI_HEARTBEAT = 10.0
 _GEMINI_CUSTOM = getattr(web, "RequestKey", web.AppKey)("gemini_custom", dict)
 
 def _get_gemini_api_key() -> str:
@@ -5358,6 +5359,61 @@ class ShimServer(DeepSeekMonitor):
             raise web.HTTPUnauthorized(text=_missing_api_key_message(route))
         return route
 
+    async def _stream_gemini(self, request, session, route, body, url, headers):
+        response = _sse_response()
+        await response.prepare(request)
+        types = _build_tool_types(body)
+        types.update(dict.fromkeys(request.get(_GEMINI_CUSTOM, {}), 'custom'))
+        state = ResponsesStreamState(
+            route.slug, types, source_tag=_claude_source_tag(route.model),
+            usage_finalizer=lambda usage, charge_key: self._attach_usage_cost(
+                request, usage, model_name=route.model, provider=route.provider,
+                raw=route.raw, charge_key=charge_key),
+        )
+
+        async def consume():
+            async with await _gemini_request(session, url, headers, body) as upstream:
+                if upstream.status != 200:
+                    return f'Gemini API HTTP {upstream.status}'
+                finished = False
+                async for line in _sse_lines(upstream):
+                    if line == '[DONE]':
+                        break
+                    if not line:
+                        continue
+                    event = json.loads(line)
+                    if not isinstance(event, dict) or 'error' in event:
+                        return 'Gemini API stream error'
+                    choices = event.get('choices') or []
+                    if choices and choices[0].get('finish_reason'):
+                        if choices[0]['finish_reason'] not in ('stop', 'tool_calls'):
+                            return 'Gemini generation incomplete'
+                        finished = True
+                    self._gemini_calls.capture(route.model, event)
+                    await state.write_chat_delta(response, event)
+                if not finished:
+                    return 'Gemini stream ended before finish_reason'
+
+        try:
+            await state.start(response)
+            try:
+                error = await _await_with_sse_heartbeats(
+                    consume(), response, timeout=self.timeout.total or 300, interval=_GEMINI_HEARTBEAT)
+            except TimeoutError:
+                error = 'Gemini API timeout'
+            except (ClientError, ValueError, KeyError, AttributeError, TypeError):
+                error = 'Gemini API interrupted or invalid stream'
+            if error:
+                failed = state._response('failed')
+                failed['error'] = {'code': 'gemini_upstream_error', 'message': error}
+                await _write_sse(response, {'type': 'response.failed', 'response': failed})
+            else:
+                await state.finish(response)
+            await response.write_eof()
+        except (ClientDisconnected, ConnectionResetError):
+            pass
+        return response
+
     async def _post_openai_chat(
         self, request: web.Request, route: ShimModel, body: dict[str, Any], as_responses: bool
     ) -> web.StreamResponse:
@@ -5368,8 +5424,12 @@ class ShimServer(DeepSeekMonitor):
         else:
             _dump_debug_request(route.slug, url, body)
         async with ClientSession(timeout=self.timeout) as session:
-            options = {'allow_redirects': False} if route.slug == 'gemini' else {}
-            upstream = await session.post(url, json=body, headers=headers, **options)
+            if route.slug == 'gemini':
+                if as_responses and body.get('stream'):
+                    return await self._stream_gemini(request, session, route, body, url, headers)
+                upstream = await _gemini_request(session, url, headers, body)
+            else:
+                upstream = await session.post(url, json=body, headers=headers)
             if route.slug == 'gemini' and 300 <= upstream.status < 400:
                 raise web.HTTPBadGateway(text='Unexpected upstream redirect')
             if upstream.status >= 400:
@@ -8895,6 +8955,18 @@ async def _safe_write(response: web.StreamResponse, data: bytes) -> None:
         }:
             raise ClientDisconnected() from exc
         raise
+
+
+async def _gemini_request(session, url, headers, body):
+    # Never replay an accepted request, a partial stream or an ambiguous timeout.
+    upstream = await session.post(url, json=body, headers=headers, allow_redirects=False)
+    if upstream.status == 503:
+        delay = upstream.headers.get('Retry-After', '1')
+        if delay.isdecimal() and len(delay) <= 2 and int(delay) <= 10:
+            upstream.close()
+            await asyncio.sleep(int(delay))
+            upstream = await session.post(url, json=body, headers=headers, allow_redirects=False)
+    return upstream
 
 
 async def _await_with_sse_heartbeats(

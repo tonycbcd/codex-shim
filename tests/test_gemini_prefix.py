@@ -443,3 +443,49 @@ def test_gemini_orphan_result_is_data_not_a_tool_or_user_instruction(kind):
     assert [m['role'] for m in messages] == ['user', 'assistant', 'user']
     assert 'progress=73%' in messages[1]['content']
     assert 'tool_call_id' not in messages[1]
+
+
+@pytest.mark.parametrize('scenario, attempts, success', [
+    ('recover', 2, True), ('busy', 2, False), ('invalid', 1, False),
+    ('truncated', 1, False), ('timeout', 1, False), ('error', 1, False),
+])
+async def test_gemini_stream_lifecycle(scenario, attempts, success, monkeypatch, tmp_path):
+    import asyncio
+    seen = []
+
+    async def handler(request):
+        seen.append(await request.json())
+        if scenario == 'busy' or (scenario == 'recover' and len(seen) == 1):
+            return web.Response(status=503, headers={'Retry-After': '0'})
+        if scenario == 'invalid':
+            return web.Response(status=400)
+        if scenario == 'error':
+            return web.Response(body=b'data: {"error":{"message":"private"}}\n\n')
+        if scenario == 'truncated':
+            return web.Response(body=FAKE_CHAT_SSE.split(b'\n\n')[0] + b'\n\n')
+        await asyncio.sleep(.15 if scenario == 'timeout' else .04)
+        return web.Response(body=FAKE_CHAT_SSE, content_type='text/event-stream')
+
+    app = web.Application()
+    app.router.add_post('/v1/chat/completions', handler)
+    monkeypatch.setenv('GEMINI_API_KEY', 'fake')
+    monkeypatch.setattr(srv, '_GEMINI_HEARTBEAT', .005)
+    settings = tmp_path / 'settings.json'
+    settings.write_text('{"customModels": []}')
+    async with TestServer(app) as upstream:
+        monkeypatch.setenv('GEMINI_BASE_URL', f'http://127.0.0.1:{upstream.port}')
+        shim = srv.ShimServer(settings)
+        if scenario == 'timeout':
+            shim.timeout = srv.ClientTimeout(total=.06)
+        async with TestClient(TestServer(shim.app())) as client:
+            resp = await client.post('/v1/responses', json={
+                'model': 'gpt-5', 'input': '[gemini] ping', 'stream': True})
+            text = await resp.text()
+    assert len(seen) == attempts and all(body == seen[0] for body in seen)
+    if scenario in ('recover', 'timeout'):
+        assert ': codex-shim keep-alive' in text
+    assert 'private' not in text
+    events = [json.loads(line[6:])['type'] for line in text.splitlines() if line.startswith('data: {')]
+    assert events.count('response.created') == 1
+    assert events.count('response.completed') == int(success)
+    assert events.count('response.failed') == int(not success)
