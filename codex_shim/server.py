@@ -34,6 +34,7 @@ from . import deepseek_status as ds
 from .firefox_runtime import FirefoxHeartbeat, configure_heartbeat_log
 from .deepseek_monitor import DeepSeekMonitor
 from .deepseek_tools import CodexTools
+from . import guest_progress
 from .deepseek_transport import LocalResponses, OfficialResponses, read_key
 from .gemini import GeminiCalls, quota_message
 from yarl import URL
@@ -3633,6 +3634,9 @@ class ShimServer(DeepSeekMonitor):
         items = body.get('input')
         if not body.get('stream'):
             raise web.HTTPBadRequest(text='Gemini Web requires stream=true')
+        receipt = guest_progress.receipt(items) if self._web_auto else None
+        if receipt is not None:
+            items = items[:-2]
         if isinstance(items, list):
             # A reconnect can append the completed manual notice to the original
             # turn. Never skip a real answer, tool call or a newer user turn.
@@ -3655,6 +3659,28 @@ class ShimServer(DeepSeekMonitor):
             raise web.HTTPBadRequest(text='Gemini Web 本轮问题超过 32000 字符，请缩短后重试。')
         base = self._web_base(request)
         if self._web_auto:
+            if guest_progress.requested(prompt):
+                if receipt and receipt != 'sandbox_denied':
+                    prompt += '\nCodex 当前目录只读快照（非实时监控）: ' + receipt + '。请用中文报告完成比例和失败数，不推断运行状态。'
+                else:
+                    tool = guest_progress.command(body) if receipt is None else None
+                    response = _sse_response()
+                    state = ResponsesStreamState('gemini-web', tool_types={'exec': 'custom'})
+                    await response.prepare(request)
+                    await state.start(response)
+                    if tool:
+                        state.tool_namespace = tool.pop('namespace', None)
+                        await state._chat_tool_delta(response, {
+                            'index': 0, 'id': 'call_gw_' + secrets.token_hex(16), 'function': tool})
+                    else:
+                        reason = '当前客户端未提供可用的只读命令工具。' if receipt is None else '未取得有效的进度数据。'
+                        if receipt == 'sandbox_denied':
+                            reason = 'Codex 沙箱无法启动，只读检查未执行。请检查客户端沙箱配置，或提供脱敏进度摘要。'
+                        else:
+                            reason += '请确认当前目录有 progress.json、bulk.json 或 status.json，包含 total 和 completed 等计数，或提供脱敏进度摘要。'
+                        await state._text_delta(response, reason)
+                    await state.finish(response)
+                    return response
             return await self._guest_turn(request, prompt)
         # Reserve without awaiting: a backlog on the proxy must not block loopback.
         if sum(origin == base for _, _, origin in self._web_pending.values()) >= _WEB_PENDING_PER_BASE:
@@ -8187,6 +8213,7 @@ class ResponsesStreamState:
         self.message_closed = False
         self.usage: dict[str, Any] | None = None
         self.tool_calls: dict[int, dict[str, Any]] = {}
+        self.tool_namespace: str | None = None
         self.reasoning_blocks: dict[Any, dict[str, Any]] = {}
         self.next_output_index = 0
         # Map sanitized tool name -> original Responses tool type so we can
@@ -8564,6 +8591,8 @@ class ResponsesStreamState:
             "call_id": call_id,
             "name": name,
         }
+        if self.tool_namespace:
+            item['namespace'] = self.tool_namespace
         item["input" if output_type == "custom_tool_call" else "arguments"] = ""
         await _write_sse(
             response,
@@ -8758,6 +8787,8 @@ class ResponsesStreamState:
             "call_id": state["call_id"],
             "name": state["name"],
         }
+        if self.tool_namespace:
+            item['namespace'] = self.tool_namespace
         if item["type"] == "custom_tool_call":
             item["input"] = state.get("input") or _custom_tool_input(state["arguments"])
         else:
