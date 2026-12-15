@@ -34,7 +34,7 @@ from . import deepseek_status as ds
 from .firefox_runtime import FirefoxHeartbeat, configure_heartbeat_log
 from .deepseek_monitor import DeepSeekMonitor
 from .deepseek_tools import CodexTools
-from . import guest_progress, guest_agent, gemini_firefox
+from . import guest_progress, guest_agent, gemini_firefox, gemini_coding
 from .gemini_guest import guest_prompt
 from .deepseek_transport import LocalResponses, OfficialResponses, read_key
 from .gemini import GeminiCalls, quota_message
@@ -3629,15 +3629,17 @@ class ShimServer(DeepSeekMonitor):
             await response.prepare(request)
             await state.start(response)
             try:
-                answer = await _await_with_sse_heartbeats(
-                    bridge.answer(platform, agent.prompt if agent else guest_prompt(prompt)) if bridge else
-                    self._guest_answer(agent.prompt, agent=True) if agent else self._guest_answer(prompt),
-                    response, timeout=180 if bridge else 75, interval=5)
-                if agent:
-                    try:
-                        answer = agent.decode(answer)
-                    except ValueError:
-                        answer = 'Gemini Web 返回了无效或未授权的操作，已停止。'
+                answer = getattr(agent, 'local', None)
+                if answer is None:
+                    answer = await _await_with_sse_heartbeats(
+                        bridge.answer(platform, agent.prompt if agent else guest_prompt(prompt)) if bridge else
+                        self._guest_answer(agent.prompt, agent=True) if agent else self._guest_answer(prompt),
+                        response, timeout=180 if bridge else 75, interval=5)
+                    if agent:
+                        try:
+                            answer = agent.decode(answer)
+                        except ValueError:
+                            answer = 'Gemini Web 返回了无效或未授权的操作，已停止。'
             except ClientDisconnected:
                 return response
             except (OSError, RuntimeError, UnicodeError, KeyError) as exc:
@@ -3693,6 +3695,13 @@ class ShimServer(DeepSeekMonitor):
             raise web.HTTPBadRequest(text='Gemini Web 本轮问题超过 32000 字符，请缩短后重试。')
         base = self._web_base(request)
         if self._web_auto:
+            if (platform == 'gemini-web' and self._gemini_firefox and os.getenv('SHIM_GEMINI_WEB_CODING') == '1'
+                    and gemini_coding.requested(prompt, body)):
+                try:
+                    agent = gemini_coding.RustTurn(prompt, body, steps)
+                except (ValueError, TypeError):
+                    raise web.HTTPBadRequest(text='Invalid Gemini coding history') from None
+                return await self._guest_turn(request, platform, prompt, agent)
             if prompt.startswith('/agent ') or steps:
                 try:
                     guest_agent.check(prompt.startswith('/agent '))

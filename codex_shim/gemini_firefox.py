@@ -106,4 +106,6 @@ class Bridge:
         text = result.get('text')
         if not isinstance(text, str) or not text.strip():
             raise BridgeError('Gemini 网页未返回完整文本')
+        logging.getLogger(__name__).info('Gemini Firefox turn=%s route=%s selected=%s',
+                                         job[:12], platform, result['model'])
         return text
