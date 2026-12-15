@@ -590,3 +590,56 @@ async def test_web_proxy_turn(monkeypatch, tmp_path):
         output = (await r.read()).decode()
         assert '619' in output and 'response.completed' in output
         assert (await client.get(path)).status == 404
+
+
+async def test_web_concurrent_handoffs(monkeypatch, tmp_path):
+    import re
+    monkeypatch.setenv('SHIM_GEMINI_WEB_MANUAL', 'proxy')
+    settings = tmp_path / 'settings.json'
+    settings.write_text('{"customModels": []}')
+    shim = srv.ShimServer(settings, host='127.0.0.1')
+    shim._ds_proxy_ip = '172.17.0.1'
+    async with TestClient(TestServer(shim.app())) as client:
+        local = str(client.make_url('/')).rstrip('/')
+        proxy = 'https://work.match.sh'
+
+        async def start(prompt):
+            return await client.post('/v1/responses', json={
+                'input': f'[gemini-web] {prompt}', 'stream': True})
+
+        async def ticket(response):
+            assert response.status == 200
+            while line := await response.content.readline():
+                match = re.search(r'/gemini-web/[\w-]+', line.decode())
+                if match:
+                    return match[0]
+            pytest.fail('missing handoff link')
+
+        async def finish(response, path, origin, answer):
+            reply = await client.post(path, data={'answer': answer}, headers={'Origin': origin})
+            assert reply.status == 200
+            text = await response.text()
+            assert answer in text and 'response.completed' in text
+            assert (await client.get(path)).status == 404
+
+        monkeypatch.setattr(srv, '_WEB_PENDING_PER_BASE', 2)
+        first = await start('local-one')
+        one = await ticket(first)
+        second = await start('local-two')
+        two = await ticket(second)
+        assert one != two
+        assert (await start('overflow')).status == 429
+        monkeypatch.setattr(web.Request, 'remote', shim._ds_proxy_ip)
+        remote = await start('remote-three')
+        three = await ticket(remote)
+        assert (await client.get(one)).status == 404
+        assert 'remote-three' in await (await client.get(three)).text()
+        monkeypatch.setattr(web.Request, 'remote', '127.0.0.1')
+        assert (await client.get(three)).status == 404
+        assert 'local-two' in await (await client.get(two)).text()
+        await finish(second, two, local, 'answer-two')
+        monkeypatch.setattr(web.Request, 'remote', shim._ds_proxy_ip)
+        await finish(remote, three, proxy, 'answer-three')
+        monkeypatch.setattr(web.Request, 'remote', '127.0.0.1')
+        await finish(first, one, local, 'answer-one')
+        assert not shim._web_pending

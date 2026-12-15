@@ -655,6 +655,9 @@ def _add_claude_execution_guidance_anthropic(
 
 
 
+_WEB_PENDING_PER_BASE = 8
+
+
 class ShimServer(DeepSeekMonitor):
     def __init__(self, settings_path: Path = DEFAULT_SETTINGS, host: str = DEFAULT_HOST,
                  *, responses_transport: LocalResponses | None = None):
@@ -3576,10 +3579,11 @@ class ShimServer(DeepSeekMonitor):
         prompt = self._latest_user_text({'input': items[-1:] if isinstance(items, list) else items})
         if not body.get('stream') or not prompt.strip() or len(prompt) > 32000:
             raise web.HTTPBadRequest(text='Gemini Web requires a streaming text prompt (1–32000 chars)')
-        if self._web_pending:
-            raise web.HTTPConflict(text='A manual Gemini Web turn is already pending')
-        ticket = secrets.token_urlsafe(24)
         base = self._web_base(request)
+        # Reserve without awaiting: a backlog on the proxy must not block loopback.
+        if sum(origin == base for _, _, origin in self._web_pending.values()) >= _WEB_PENDING_PER_BASE:
+            raise web.HTTPTooManyRequests(text='Gemini Web 人工问答已满，请完成待回复的问题后重试。')
+        ticket = secrets.token_urlsafe(24)
         future = asyncio.get_running_loop().create_future()
         self._web_pending[ticket] = prompt, future, base
         response = _sse_response()
@@ -3589,7 +3593,7 @@ class ShimServer(DeepSeekMonitor):
             await state.start(response)
             # codex exec buffers text deltas until the message item is closed.
             notice = ResponsesStreamState('gemini-web')
-            await notice._text_delta(response, f'Gemini Web 仅支持人工问答，不能执行命令。请在 5 分钟内打开 {base}/gemini-web/{ticket} 手动提交回复。')
+            await notice._text_delta(response, f'Gemini Web 正在等待人工回复。请在 5 分钟内打开 {base}/gemini-web/{ticket} 粘贴答案。若要自动检查任务进度或执行命令，请取消本轮并使用 [gemini]（付费 API）。')
             await notice._close_message(response)
             state.next_output_index = notice.next_output_index
             try:
