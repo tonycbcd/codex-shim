@@ -62,3 +62,27 @@ class GeminiCalls:
             entry = self.calls.get(message.get('tool_call_id'))
             if entry and entry[0] == model:
                 message['tool_call_id'] = entry[1]
+
+
+def quota_message(headers, payload):
+    """Only forward known quota categories and numeric retry hints."""
+    reason = 'rate or quota limit'
+    delay = headers.get('Retry-After', '')
+    error = payload.get('error') if isinstance(payload, dict) else None
+    details = error.get('details') if isinstance(error, dict) else None
+    for detail in details if isinstance(details, list) else []:
+        if not isinstance(detail, dict):
+            continue
+        if not delay:
+            delay = str(detail.get('retryDelay', '')).removesuffix('s')
+        violations = detail.get('violations')
+        for violation in violations if isinstance(violations, list) else []:
+            if not isinstance(violation, dict):
+                continue
+            quota = str(violation.get('quotaId', '')).lower()
+            if 'perday' in quota:
+                reason = 'daily quota'
+            elif 'perminute' in quota and reason != 'daily quota':
+                reason = 'per-minute limit'
+    hint = f'; retry after {delay}s' if delay.isascii() and delay.isdigit() and len(delay) <= 6 else ''
+    return f'Gemini API HTTP 429: {reason}{hint}'

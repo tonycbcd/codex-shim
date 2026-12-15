@@ -446,7 +446,7 @@ def test_gemini_orphan_result_is_data_not_a_tool_or_user_instruction(kind):
 
 
 @pytest.mark.parametrize('scenario, attempts, success', [
-    ('recover', 2, True), ('busy', 2, False), ('invalid', 1, False),
+    ('quota', 1, False), ('recover', 2, True), ('busy', 2, False), ('invalid', 1, False),
     ('truncated', 1, False), ('timeout', 1, False), ('error', 1, False),
 ])
 async def test_gemini_stream_lifecycle(scenario, attempts, success, monkeypatch, tmp_path):
@@ -457,6 +457,10 @@ async def test_gemini_stream_lifecycle(scenario, attempts, success, monkeypatch,
         seen.append(await request.json())
         if scenario == 'busy' or (scenario == 'recover' and len(seen) == 1):
             return web.Response(status=503, headers={'Retry-After': '0'})
+        if scenario == 'quota':
+            return web.json_response({'error': {'message': 'private', 'details': [
+                {'violations': [{'quotaId': 'RequestsPerMinutePerProject'}]},
+                {'retryDelay': '42s'}]}}, status=429)
         if scenario == 'invalid':
             return web.Response(status=400)
         if scenario == 'error':
@@ -485,6 +489,8 @@ async def test_gemini_stream_lifecycle(scenario, attempts, success, monkeypatch,
     if scenario in ('recover', 'timeout'):
         assert ': codex-shim keep-alive' in text
     assert 'private' not in text
+    if scenario == 'quota':
+        assert 'HTTP 429: per-minute limit; retry after 42s' in text
     events = [json.loads(line[6:])['type'] for line in text.splitlines() if line.startswith('data: {')]
     assert events.count('response.created') == 1
     assert events.count('response.completed') == int(success)

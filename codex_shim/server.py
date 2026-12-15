@@ -35,7 +35,7 @@ from .firefox_runtime import FirefoxHeartbeat, configure_heartbeat_log
 from .deepseek_monitor import DeepSeekMonitor
 from .deepseek_tools import CodexTools
 from .deepseek_transport import LocalResponses, OfficialResponses, read_key
-from .gemini import GeminiCalls
+from .gemini import GeminiCalls, quota_message
 from yarl import URL
 from .hostguard import build_allowed_hosts, host_guard_middleware
 from .settings import (
@@ -5373,6 +5373,12 @@ class ShimServer(DeepSeekMonitor):
 
         async def consume():
             async with await _gemini_request(session, url, headers, body) as upstream:
+                if upstream.status == 429:
+                    try:
+                        payload = await upstream.json(content_type=None)
+                    except (ValueError, ClientError):
+                        payload = None
+                    return quota_message(upstream.headers, payload)
                 if upstream.status != 200:
                     return f'Gemini API HTTP {upstream.status}'
                 finished = False
