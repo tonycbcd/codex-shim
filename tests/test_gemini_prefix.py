@@ -416,3 +416,30 @@ def test_gemini_signed_replay():
         assert 'extra_content' not in replay[0]['tool_calls'][0]
         cache.restore('model', replay)
         assert replay == [{'tool_calls': [{'id': 'native', 'extra_content': extra}]}, {'tool_call_id': 'native'}]
+
+
+def test_gemini_history_pairs_by_id_before_signature_restore():
+    cache = srv.GeminiCalls()
+    cache.calls['call_gm_a'] = ('model', 'native', 'opaque')
+    messages = srv.responses_to_chat({'input': [
+        {'type': 'function_call', 'call_id': cid, 'name': name, 'arguments': '{}'}
+        for cid, name in [('call_gm_a', 'read'), ('b', 'list_files')]
+    ] + [{'type': 'function_call_output', 'call_id': cid, 'output': 'value'}
+         for cid in ['b', 'call_gm_a', 'b']]}, 'model')['messages']
+    cache.restore('model', messages)
+    assert [(m['tool_call_id'], m['name']) for m in messages if m['role'] == 'tool'] == [
+        ('b', 'list_files'), ('native', 'read')]
+    assert messages[-1]['role'] == 'assistant'
+
+
+@pytest.mark.parametrize('kind', ['function_call_output', 'custom_tool_call_output'])
+def test_gemini_orphan_result_is_data_not_a_tool_or_user_instruction(kind):
+    body = srv.CodexTools().prepare({'input': [
+        {'role': 'user', 'content': 'test'},
+        {'type': kind, 'call_id': 'old', 'output': 'progress=73%'},
+        {'role': 'user', 'content': 'check progress'}]})
+    messages = srv.responses_to_chat(srv.GeminiCalls.prepare_history(body), 'model')['messages']
+    srv.GeminiCalls().restore('model', messages)
+    assert [m['role'] for m in messages] == ['user', 'assistant', 'user']
+    assert 'progress=73%' in messages[1]['content']
+    assert 'tool_call_id' not in messages[1]

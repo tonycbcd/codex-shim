@@ -3525,7 +3525,7 @@ class ShimServer(DeepSeekMonitor):
         except (KeyError, ValueError, AttributeError, TypeError):
             raise web.HTTPBadRequest(text='Invalid Gemini tool declaration') from None
         request[_GEMINI_CUSTOM] = bridge.custom
-        forwarded = responses_to_chat(normalized, route.model)
+        forwarded = responses_to_chat(self._gemini_calls.prepare_history(normalized), route.model)
         return await self._post_openai_chat(request, route, forwarded, as_responses=True)
 
     # ── Kimi official API passthrough (kimi-k2.7) ───────────────────────────────
