@@ -30,7 +30,9 @@ async def main():
         client = GeminiClient()
         try:
             await client.init(timeout=40, auto_close=False, auto_refresh=False)
-            result = await client.generate_content(guest_prompt(sys.stdin.buffer.read().decode()), temporary=True)
+            question = sys.stdin.buffer.read().decode()
+            prompt = question if sys.argv[1:] == ['--agent'] else guest_prompt(question)
+            result = await client.generate_content(prompt, temporary=True)
             sys.stdout.buffer.write(result.text.encode())
         finally:
             await client.close()

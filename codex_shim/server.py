@@ -34,7 +34,7 @@ from . import deepseek_status as ds
 from .firefox_runtime import FirefoxHeartbeat, configure_heartbeat_log
 from .deepseek_monitor import DeepSeekMonitor
 from .deepseek_tools import CodexTools
-from . import guest_progress
+from . import guest_progress, guest_agent
 from .deepseek_transport import LocalResponses, OfficialResponses, read_key
 from .gemini import GeminiCalls, quota_message
 from yarl import URL
@@ -3585,10 +3585,10 @@ class ShimServer(DeepSeekMonitor):
         <form method=post><textarea required name=answer rows=15 cols=80 placeholder=粘贴网页回复></textarea>
         <p><button>仅作为文本返回 Codex</button></p></form>""")
 
-    async def _guest_answer(self, prompt):
+    async def _guest_answer(self, prompt, *, agent=False):
         # Keep third-party dependencies, browser profiles and service secrets apart.
         proc = await asyncio.create_subprocess_exec(
-            '/opt/codex-gemini-guest/bin/python', '-IB', '/opt/codex-gemini-guest/guest.py',
+            '/opt/codex-gemini-guest/bin/python', '-IB', '/opt/codex-gemini-guest/guest.py', *(['--agent'] if agent else []),
             user='nobody', group='nogroup', extra_groups=[], cwd='/',
             env={'PATH': '/usr/bin:/bin'}, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
@@ -3606,7 +3606,7 @@ class ShimServer(DeepSeekMonitor):
                     pass
                 await proc.wait()
 
-    async def _guest_turn(self, request, prompt):
+    async def _guest_turn(self, request, prompt, agent=None):
         if self._guest_slots.locked():
             raise web.HTTPTooManyRequests(text='Gemini Web 匿名请求繁忙，请稍后重试。')
         async with self._guest_slots:
@@ -3616,7 +3616,13 @@ class ShimServer(DeepSeekMonitor):
             await state.start(response)
             try:
                 answer = await _await_with_sse_heartbeats(
-                    self._guest_answer(prompt), response, timeout=75, interval=5)
+                    self._guest_answer(agent.prompt, agent=True) if agent else self._guest_answer(prompt),
+                    response, timeout=75, interval=5)
+                if agent:
+                    try:
+                        answer = agent.decode(answer)
+                    except ValueError:
+                        answer = 'Gemini Web 返回了无效或未授权的操作，已停止。'
             except ClientDisconnected:
                 return response
             except (OSError, RuntimeError, UnicodeError, KeyError) as exc:
@@ -3626,7 +3632,15 @@ class ShimServer(DeepSeekMonitor):
                     else 'Gemini Web 匿名问答不可用，未切换至付费 API。')}
                 await _write_sse(response, {'type': 'response.failed', 'response': failed})
             else:
-                await state._text_delta(response, answer)
+                if isinstance(answer, tuple):
+                    name, state.tool_namespace, args = answer
+                    if 'input' in args:
+                        state.tool_types[name] = 'custom'
+                    await state._chat_tool_delta(response, {
+                        'index': 0, 'id': 'call_gwa_' + secrets.token_hex(16),
+                        'function': {'name': name, 'arguments': json.dumps(args)}})
+                else:
+                    await state._text_delta(response, answer)
                 await state.finish(response)
             return response
 
@@ -3634,6 +3648,10 @@ class ShimServer(DeepSeekMonitor):
         items = body.get('input')
         if not body.get('stream'):
             raise web.HTTPBadRequest(text='Gemini Web requires stream=true')
+        try:
+            items, steps = guest_agent.split(items) if self._web_auto else (items, [])
+        except guest_agent.InvalidTurn as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from None
         receipt = guest_progress.receipt(items) if self._web_auto else None
         if receipt is not None:
             items = items[:-2]
@@ -3659,6 +3677,15 @@ class ShimServer(DeepSeekMonitor):
             raise web.HTTPBadRequest(text='Gemini Web 本轮问题超过 32000 字符，请缩短后重试。')
         base = self._web_base(request)
         if self._web_auto:
+            if prompt.startswith('/agent ') or steps:
+                try:
+                    guest_agent.check(prompt.startswith('/agent '))
+                    agent = guest_agent.Turn(prompt, body, steps)
+                except guest_agent.InvalidTurn as exc:
+                    raise web.HTTPBadRequest(text=str(exc)) from None
+                except (ValueError, TypeError):
+                    raise web.HTTPBadRequest(text='Invalid Gemini agent history') from None
+                return await self._guest_turn(request, prompt, agent)
             if guest_progress.requested(prompt):
                 if receipt and receipt != 'sandbox_denied':
                     prompt += '\nCodex 当前目录只读快照（非实时监控）: ' + receipt + '。请用中文报告完成比例和失败数，不推断运行状态。'
