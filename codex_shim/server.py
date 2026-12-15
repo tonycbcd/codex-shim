@@ -1318,7 +1318,7 @@ class ShimServer(DeepSeekMonitor):
             middlewares=[host_guard_middleware(allowed_hosts)],
         )
         if self._gemini_firefox and self._web_auto:
-            app.router.add_get('/local/gemini-firefox', self._gemini_firefox.connect)
+            self._gemini_firefox.mount(app, os.getenv('SHIM_GEMINI_FIREFOX_PORT'))
         if not self._web_auto and self._web_remote and self._ds_proxy_ip:
             app.router.add_get('/v1/gemini-web/{ticket}', self._web_review)
             app.router.add_post('/v1/gemini-web/{ticket}', self._web_review)

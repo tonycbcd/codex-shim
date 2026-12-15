@@ -76,3 +76,28 @@ async def test_unpaired_proxy_never_uses_api(monkeypatch, tmp_path):
                     {'role':'user','content':'[gemini] old'},
                     {'role':'user','content':f'[{mode}] hello'}]})
                 assert response.status == 503 and 'Firefox' in await response.text()
+
+
+async def test_separate_pairing_port(unused_tcp_port):
+    from aiohttp import ClientSession, web
+    from codex_shim.gemini_firefox import Bridge
+
+    app = web.Application()
+    bridge = Bridge('x' * 32)
+    bridge.mount(app, unused_tcp_port)
+    base = f'http://127.0.0.1:{unused_tcp_port}'
+    path = '/local/gemini-firefox'
+    async with TestClient(TestServer(app)) as main, ClientSession() as client:
+        assert (await main.get(path)).status == 404
+        assert (await client.post(base + '/v1/responses')).status == 404
+        assert (await client.get(base + path)).status == 403
+        async with client.ws_connect(base + path, origin='moz-extension://test') as ws:
+            await ws.send_str(bridge.key)
+            await ws.send_json({})
+            await ws.ping()
+            other = web.Application()
+            Bridge('y' * 32).mount(other, unused_tcp_port)
+            async with TestClient(TestServer(other)) as second:
+                assert (await second.get(path)).status == 404
+                assert bridge.socket is not None
+    assert bridge.socket is None

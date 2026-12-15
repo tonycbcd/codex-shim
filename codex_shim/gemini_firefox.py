@@ -1,6 +1,9 @@
 """One paired local Firefox extension, one isolated chat per turn."""
 import asyncio
 import secrets
+import logging
+
+from .hostguard import DEFAULT_ALLOWED_HOSTS, host_guard_middleware
 from aiohttp import web, WSMsgType
 
 
@@ -23,6 +26,31 @@ class Bridge:
         self.key = key
         self.socket = self.pending = None
         self.slots = asyncio.Semaphore(1)
+
+    def mount(self, app, port=None):
+        path = '/local/gemini-firefox'
+        if not port:
+            app.router.add_get(path, self.connect)
+            return
+
+        async def listener(_):
+            local = web.Application(middlewares=[host_guard_middleware(DEFAULT_ALLOWED_HOSTS)])
+            local.router.add_get(path, self.connect)
+            runner = web.AppRunner(local, shutdown_timeout=2)
+            await runner.setup()
+            try:
+                try:
+                    await web.TCPSite(runner, '127.0.0.1', int(port)).start()
+                except (OSError, ValueError, OverflowError):
+                    # A failed Firefox pairing must not take down other providers.
+                    logging.exception('Gemini Firefox listener unavailable')
+                yield
+            finally:
+                if self.socket is not None:
+                    await self.socket.close()
+                await runner.cleanup()
+
+        app.cleanup_ctx.append(listener)
 
     async def connect(self, request):
         if request.remote != '127.0.0.1' or not request.headers.get('Origin', '').startswith('moz-extension://'):
