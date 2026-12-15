@@ -4,7 +4,7 @@ import secrets
 from aiohttp import web, WSMsgType
 
 
-ROUTES = {'gemini-web': ['pro', 'thinking'], 'gemini-web-pro': ['pro'],
+ROUTES = {'gemini-web': ['pro', 'thinking', 'auto'], 'gemini-web-pro': ['pro'],
           'gemini-web-flash': ['flash'], 'gemini-web-auto': ['auto']}
 
 
@@ -61,6 +61,12 @@ class Bridge:
             result = await future
         finally:
             self.pending = None
+        if result.get('error') == 'input':
+            raise BridgeError('Gemini 输入内容或临时聊天状态发生变化，未发送')
+        if result.get('error') == 'send':
+            raise BridgeError('Gemini 网页发送按钮未就绪，未发送')
+        if result.get('error') in ('timeout', 'reply'):
+            raise BridgeError('Gemini 网页未确认完整回复，请勿重复提交')
         if result.get('error') == 'draft':
             raise BridgeError('Gemini 输入框已有草稿，未发送。请先保存并移走草稿')
         if result.get('error') in ('no_picker', 'model_unavailable'):

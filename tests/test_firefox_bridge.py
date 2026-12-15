@@ -12,6 +12,7 @@ async def test_paired_firefox(monkeypatch, tmp_path):
     settings = tmp_path / 'settings.json'
     settings.write_text('{"customModels": []}')
     shim = server.ShimServer(settings, host='127.0.0.1')
+    assert shim._firefox is None
     async with TestClient(TestServer(shim.app())) as client:
         async def ask(mode):
             return await client.post('/v1/responses', json={'stream': True, 'input': [
@@ -27,7 +28,7 @@ async def test_paired_firefox(monkeypatch, tmp_path):
         assert ws.closed
         ws = await client.ws_connect(path, origin='moz-extension://test')
         await ws.send_str(key.read_text())
-        for suffix, models in [('', ['pro','thinking']), ('-pro',['pro']), ('-auto',['auto']), ('-flash',['flash'])]:
+        for suffix, models in [('', ['pro','thinking','auto']), ('-pro',['pro']), ('-auto',['auto']), ('-flash',['flash'])]:
             r = await ask('gemini-web'+suffix)
             assert r.status == 200
             job = await ws.receive_json(timeout=2)
@@ -36,7 +37,8 @@ async def test_paired_firefox(monkeypatch, tmp_path):
             assert (await ask('gemini-web')).status == 429
             await ws.send_json({'id':job['id'], 'model':models[0], 'text':'synthetic answer'})
             assert 'response.completed' in await r.text()
-        for failure in [{'model':'flash','text':'wrong'}, {'error':'quota'}, {'error':'draft'}, {'error':'no_picker'}, {'error':'model_unavailable'}]:
+        for failure in [{'model':'flash','text':'wrong'}, {'error':'quota'}, {'error':'draft'}, {'error':'no_picker'}, {'error':'model_unavailable'},
+                        {'error':'input'}, {'error':'send'}, {'error':'reply'}, {'error':'timeout'}]:
             r = await ask('gemini-web-pro')
             job = await ws.receive_json(timeout=2)
             await ws.send_json(dict(failure, id=job['id']))

@@ -686,7 +686,7 @@ class ShimServer(DeepSeekMonitor):
        self._web_pending = {}
        self._web_auto = os.getenv('SHIM_GEMINI_WEB_AUTO') == '1'
        key_file = os.getenv('SHIM_GEMINI_FIREFOX_KEY_FILE')
-       self._firefox = gemini_firefox.Bridge(Path(key_file).read_text().strip()) if key_file else None
+       self._gemini_firefox = gemini_firefox.Bridge(Path(key_file).read_text().strip()) if key_file else None
        self._guest_slots = asyncio.Semaphore(4)
        self._web_enabled = os.getenv('SHIM_GEMINI_WEB_MANUAL') == '1' and host == '127.0.0.1'
        self._web_remote = os.getenv('SHIM_GEMINI_WEB_MANUAL') == 'proxy'
@@ -703,8 +703,8 @@ class ShimServer(DeepSeekMonitor):
                 raise web.HTTPServiceUnavailable(text='Gemini Web automatic mode disabled')
             if not self._web_base(request):
                 raise web.HTTPServiceUnavailable(text='Gemini Web manual bridge disabled')
-            if platform in gemini_firefox.ROUTES and (platform != 'gemini-web' or self._firefox):
-                if not self._firefox or self._firefox.socket is None:
+            if platform in gemini_firefox.ROUTES and (platform != 'gemini-web' or self._gemini_firefox):
+                if not self._gemini_firefox or self._gemini_firefox.socket is None:
                     raise web.HTTPServiceUnavailable(text='Firefox Gemini 扩展未连接')
             return platform  # Never stick a manual turn to a provider session.
         if _is_gemini(platform) and not re.fullmatch(r'gemini(?:-[a-z0-9][a-z0-9._-]{0,119})?', platform):
@@ -1317,8 +1317,8 @@ class ShimServer(DeepSeekMonitor):
             client_max_size=64 * 1024 * 1024,
             middlewares=[host_guard_middleware(allowed_hosts)],
         )
-        if self._firefox and self._web_auto:
-            app.router.add_get('/local/gemini-firefox', self._firefox.connect)
+        if self._gemini_firefox and self._web_auto:
+            app.router.add_get('/local/gemini-firefox', self._gemini_firefox.connect)
         if not self._web_auto and self._web_remote and self._ds_proxy_ip:
             app.router.add_get('/v1/gemini-web/{ticket}', self._web_review)
             app.router.add_post('/v1/gemini-web/{ticket}', self._web_review)
@@ -3619,7 +3619,7 @@ class ShimServer(DeepSeekMonitor):
                 await proc.wait()
 
     async def _guest_turn(self, request, platform, prompt, agent=None):
-        bridge = self._firefox if platform in gemini_firefox.ROUTES else None
+        bridge = self._gemini_firefox if platform in gemini_firefox.ROUTES else None
         slots = bridge.slots if bridge else self._guest_slots
         if slots.locked():
             raise web.HTTPTooManyRequests(text='Gemini Web 请求繁忙，请稍后重试。')
