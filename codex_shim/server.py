@@ -34,7 +34,8 @@ from . import deepseek_status as ds
 from .firefox_runtime import FirefoxHeartbeat, configure_heartbeat_log
 from .deepseek_monitor import DeepSeekMonitor
 from .deepseek_tools import CodexTools
-from .deepseek_transport import LocalResponses, OfficialResponses
+from .deepseek_transport import LocalResponses, OfficialResponses, read_key
+from .gemini import GeminiCalls
 from yarl import URL
 from .hostguard import build_allowed_hosts, host_guard_middleware
 from .settings import (
@@ -134,15 +135,22 @@ def _get_xai_api_key() -> str:
         return ""
 # Gemini official API configuration (OpenAI-compatible endpoint)
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
-GEMINI_DEFAULT_MODEL = "gemini-4-hydrogen"
+GEMINI_DEFAULT_MODEL = "gemini-3.6-flash"
+_GEMINI_CUSTOM = getattr(web, "RequestKey", web.AppKey)("gemini_custom", dict)
 
 def _get_gemini_api_key() -> str:
     """Read Gemini API key from GEMINI_API_KEY or GOOGLE_API_KEY environment variables."""
+    if path := os.environ.get("SHIM_GEMINI_KEY_FILE"):
+        return read_key(Path(path)) or ""
     for env_var in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
         val = os.environ.get(env_var, "").strip()
         if val:
             return val
     return ""
+
+
+def _is_gemini(platform):
+    return platform == 'gemini' or bool(platform and platform.startswith('gemini-'))
 
 
 def _gemini_model() -> str:
@@ -152,6 +160,8 @@ def _gemini_model() -> str:
 
 def _gemini_base_url() -> str:
     """Return Gemini base URL, allowing override via GEMINI_BASE_URL env var."""
+    if os.environ.get("SHIM_GEMINI_KEY_FILE"):
+        return GEMINI_API_BASE
     return os.environ.get("GEMINI_BASE_URL", "").strip() or GEMINI_API_BASE
 BEDROCK_OPUS_5   = "us.anthropic.claude-opus-5"
 BEDROCK_OPUS_4_8 = "us.anthropic.claude-opus-4-8"
@@ -666,12 +676,19 @@ class ShimServer(DeepSeekMonitor):
        self._grok_process: asyncio.subprocess.Process | None = None
        self._grok_log_handle: Any | None = None
        self._session_platforms: dict[str, str] = {}
+       self._gemini_calls = GeminiCalls()
        self._ds_proxy_ip = None
        self._session_costs: dict[str, dict[str, Any]] = {}
 
     async def _select_ready_platform(self, request, explicit_platform, body):
         # Check a new selection before committing it, and sticky follow-ups before sending.
         platform = explicit_platform or self._resolve_session_platform(request, None, body)
+        if _is_gemini(platform) and not re.fullmatch(r'gemini(?:-[a-z0-9][a-z0-9._-]{0,119})?', platform):
+            raise web.HTTPBadRequest(text='Invalid Gemini model name')
+        if _is_gemini(platform) and os.environ.get('SHIM_GEMINI_KEY_FILE'):
+            if request.remote not in ('127.0.0.1', '::1') and not (
+                    self._ds_proxy_ip and request.remote == self._ds_proxy_ip):
+                raise web.HTTPForbidden(text='Gemini API requires a trusted proxy')
         if platform in DEEPSEEK_ROUTES and self._ds_transport:
             self._ds.check()
             if isinstance(self._ds_transport, OfficialResponses):
@@ -720,7 +737,8 @@ class ShimServer(DeepSeekMonitor):
                 self._session_platforms[session_id] = explicit_platform
             return explicit_platform
         # Codex resends its default GPT model on follow-ups and compaction.
-        if session_id and self._session_platforms.get(session_id) in DEEPSEEK_ROUTES:
+        if session_id and (self._session_platforms.get(session_id) in DEEPSEEK_ROUTES
+                           or _is_gemini(self._session_platforms.get(session_id))):
             return self._session_platforms[session_id]
         requested_model = str((body or {}).get("model") or "").strip().lower()
         if requested_model.startswith("gpt-") and _chatgpt_platform_upstream_model(
@@ -1757,7 +1775,7 @@ class ShimServer(DeepSeekMonitor):
         # override prefixes retained in older conversation history.
         explicit_platform = requested_platform or prefix_platform or header_platform or None
         platform = await self._select_ready_platform(request, explicit_platform, body)
-        if platform not in DEEPSEEK_ROUTES:
+        if platform not in DEEPSEEK_ROUTES and not _is_gemini(platform):
             body = await self._maybe_apply_auto_router(body)
         body = self._normalize_explicit_platform_model(body, explicit_platform)
         if platform:
@@ -1815,8 +1833,8 @@ class ShimServer(DeepSeekMonitor):
                     raise web.HTTPServiceUnavailable(
                         text=f"ChatGPT passthrough unavailable; explicit [{platform}] requests will not be rerouted"
                     )
-            elif platform == "gemini":
-                return await self._gemini_passthrough(request, body)
+            elif _is_gemini(platform):
+                return await self._gemini_passthrough(request, body, platform)
             elif platform in {"claud", "claude", "kiro", *CLAUDE_PREFIX_MODELS}:
                 pass
             else:
@@ -1952,8 +1970,8 @@ class ShimServer(DeepSeekMonitor):
                     text=f"No Bedrock model configured for [{platform}]; add it to models.json with provider=bedrock"
                 )
         model = str(body.get("model") or "")
-        if platform == "gemini":
-            route = self._gemini_route()
+        if _is_gemini(platform):
+            route = self._gemini_route(platform)
             compact_body = _compact_request_body(body, route.model)
             forwarded = responses_to_chat(compact_body, route.model)
             forwarded["stream"] = False
@@ -3473,7 +3491,7 @@ class ShimServer(DeepSeekMonitor):
             await session.close()
 
 
-    def _gemini_route(self) -> ShimModel:
+    def _gemini_route(self, platform="gemini") -> ShimModel:
         """Build a temporary ShimModel for Gemini. Raises 503 if no API key."""
         api_key = _get_gemini_api_key()
         if not api_key:
@@ -3483,10 +3501,11 @@ class ShimServer(DeepSeekMonitor):
                     "Set the GEMINI_API_KEY or GOOGLE_API_KEY environment variable."
                 )
             )
+        model = _gemini_model() if platform == "gemini" else platform
         return ShimModel(
             slug="gemini",
-            model=_gemini_model(),
-            display_name=f"Gemini ({_gemini_model()})",
+            model=model,
+            display_name=f"Gemini ({model})",
             provider="generic-chat-completion-api",
             base_url=_gemini_base_url(),
             api_key=api_key,
@@ -3496,10 +3515,17 @@ class ShimServer(DeepSeekMonitor):
         self,
         request: web.Request,
         body: dict[str, Any],
+        platform="gemini",
     ) -> web.StreamResponse:
         """Forward a Responses API request to Google Gemini via its OpenAI-compatible endpoint."""
-        route = self._gemini_route()
-        forwarded = responses_to_chat(body, route.model)
+        route = self._gemini_route(platform)
+        bridge = CodexTools()
+        try:
+            normalized = bridge.prepare(body)
+        except (KeyError, ValueError, AttributeError, TypeError):
+            raise web.HTTPBadRequest(text='Invalid Gemini tool declaration') from None
+        request[_GEMINI_CUSTOM] = bridge.custom
+        forwarded = responses_to_chat(normalized, route.model)
         return await self._post_openai_chat(request, route, forwarded, as_responses=True)
 
     # ── Kimi official API passthrough (kimi-k2.7) ───────────────────────────────
@@ -5337,9 +5363,15 @@ class ShimServer(DeepSeekMonitor):
     ) -> web.StreamResponse:
         url = _join_url(route.base_url, "/chat/completions")
         headers = _openai_headers(route)
-        _dump_debug_request(route.slug, url, body)
+        if route.slug == 'gemini':
+            self._gemini_calls.restore(route.model, body['messages'])
+        else:
+            _dump_debug_request(route.slug, url, body)
         async with ClientSession(timeout=self.timeout) as session:
-            upstream = await session.post(url, json=body, headers=headers)
+            options = {'allow_redirects': False} if route.slug == 'gemini' else {}
+            upstream = await session.post(url, json=body, headers=headers, **options)
+            if route.slug == 'gemini' and 300 <= upstream.status < 400:
+                raise web.HTTPBadGateway(text='Unexpected upstream redirect')
             if upstream.status >= 400:
                 return await _error_response(upstream, slug=route.slug)
             if body.get("stream"):
@@ -5347,7 +5379,14 @@ class ShimServer(DeepSeekMonitor):
             payload = await upstream.json(content_type=None)
         if as_responses:
             tool_types = _build_tool_types(body)
+            if route.slug == 'gemini':
+                self._gemini_calls.capture(route.model, payload)
+                tool_types.update(dict.fromkeys(request.get(_GEMINI_CUSTOM, {}), 'custom'))
             payload = chat_completion_to_response(payload, route.slug, tool_types)
+            if route.slug == 'gemini':
+                for item in payload.get('output', []):
+                    if item.get('type') == 'custom_tool_call' and 'arguments' in item:
+                        item['input'] = _custom_tool_input(item.pop('arguments'))
             if isinstance(payload, dict):
                 payload = self._attach_cost_to_responses_payload(
                     request,
@@ -5814,6 +5853,8 @@ class ShimServer(DeepSeekMonitor):
         stream_usage: dict[str, Any] | None = None
         if as_responses:
             tool_types = _build_tool_types(body) if body else {}
+            if route.slug == 'gemini':
+                tool_types.update(dict.fromkeys(request.get(_GEMINI_CUSTOM, {}), 'custom'))
             state = ResponsesStreamState(
                 route.slug,
                 tool_types,
@@ -5838,6 +5879,8 @@ class ShimServer(DeepSeekMonitor):
                 except json.JSONDecodeError:
                     continue
                 if as_responses:
+                    if route.slug == 'gemini':
+                        self._gemini_calls.capture(route.model, event)
                     await state.write_chat_delta(response, event)
                 else:
                     usage = event.get("usage")
@@ -6137,6 +6180,13 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
 
         last_platform = None
         while True:
+            gem = re.match(r'\A[ \t]*\[([a-z0-9.`_-]{1,160})\][ \t]*', remaining, re.I)
+            if gem:
+                candidate = gem[1].replace('`', '').lower()
+                if re.fullmatch(r'gemini(?:-[a-z0-9][a-z0-9._-]{0,119})?', candidate):
+                    last_platform = candidate
+                    remaining = remaining[gem.end():]
+                    continue
             m = prefix_pattern.match(remaining)
             if not m:
                 break

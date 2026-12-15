@@ -381,3 +381,38 @@ async def test_non_gemini_prefix_not_routed_to_gemini(monkeypatch, tmp_path):
         )
 
     assert not gemini_called, "_gemini_passthrough must not be called for [claude]"
+
+
+@pytest.mark.parametrize('tag,model', [
+    ('gemini', 'gemini-3.6-flash'), ('ge`mini-4-hydro`gen', 'gemini-4-hydrogen'),
+    ('`gemini-4-neon`', 'gemini-4-neon'), ('gemini-3.8-flash', 'gemini-3.8-flash'),
+])
+@pytest.mark.asyncio
+async def test_gemini_explicit_sticky_and_compact(tag, model, monkeypatch, tmp_path):
+    monkeypatch.setenv('GEMINI_API_KEY', 'fixture')
+    monkeypatch.delenv('GEMINI_MODEL', raising=False)
+    seen = []
+    async def post(self, request, route, body, as_responses):
+        seen.append(route.model)
+        return web.json_response({'object': 'response', 'output': [], 'status': 'completed'})
+    monkeypatch.setattr(srv.ShimServer, '_post_openai_chat', post)
+    async with TestClient(TestServer(srv.ShimServer(tmp_path / 'settings').app())) as client:
+        for path, text in [('', f'[{tag}] hello'), ('', 'again'), ('/compact', 'compact')]:
+            r = await client.post('/v1/responses' + path, headers={'session_id': 'test'},
+                                  json={'model': 'gpt-5', 'input': text})
+            assert r.status == 200
+    assert seen == [model] * 3
+
+
+def test_gemini_signed_replay():
+    cache = srv.GeminiCalls()
+    extra = {'google': {'thought_signature': 'opaque'}}
+    for key in ('message', 'delta'):
+        call = {'id': 'native', 'extra_content': extra}
+        cache.capture('model', {'choices': [{key: {'tool_calls': [call]}}]})
+        assert call['id'] != 'native'
+        replay = [{'tool_calls': [{'id': call['id']}]}, {'tool_call_id': call['id']}]
+        cache.restore('other', replay)
+        assert 'extra_content' not in replay[0]['tool_calls'][0]
+        cache.restore('model', replay)
+        assert replay == [{'tool_calls': [{'id': 'native', 'extra_content': extra}]}, {'tool_call_id': 'native'}]
