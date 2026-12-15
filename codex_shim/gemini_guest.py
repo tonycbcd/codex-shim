@@ -6,6 +6,20 @@ import sys
 import tempfile
 
 
+def guest_prompt(question: str) -> str:
+    return (
+        "You are answering a single text question from a Codex programming session. "
+        "Reply in the user's language. Unless explicitly named, tasks and progress refer "
+        "to the user's Codex project, not Google Tasks, Gmail or other personal apps. "
+        "You have only the text below, no session history, terminal, files or connected apps. "
+        "Do not invoke extensions, suggest account settings, or claim to have checked live state. "
+        "If asked for progress, use evidence in the question. If insufficient, say you cannot "
+        "check it here and request a short redacted status excerpt or suggest using the "
+        "[deepseek] API route in Codex for a tool-based check.\n\n"
+        "User question:\n" + question
+    )
+
+
 async def main():
     if os.geteuid() == 0 or importlib.util.find_spec('browser_cookie3'):
         raise RuntimeError('Unsafe guest environment')
@@ -16,7 +30,7 @@ async def main():
         client = GeminiClient()
         try:
             await client.init(timeout=40, auto_close=False, auto_refresh=False)
-            result = await client.generate_content(sys.stdin.buffer.read().decode(), temporary=True)
+            result = await client.generate_content(guest_prompt(sys.stdin.buffer.read().decode()), temporary=True)
             sys.stdout.buffer.write(result.text.encode())
         finally:
             await client.close()

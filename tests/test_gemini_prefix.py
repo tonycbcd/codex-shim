@@ -702,3 +702,11 @@ async def test_guest_reconnect_after_manual_notice(monkeypatch, tmp_path):
             r = await client.post('/v1/responses', json={'stream': True, 'input': history + [tail]})
             assert r.status == 400
         assert seen == ['hello', 'hello']
+
+
+def test_guest_prompt_preserves_question_and_scopes_tasks_to_codex():
+    from codex_shim.gemini_guest import guest_prompt
+    question = '再看下当前任务进度如何\n已完成 12/40'
+    framed = guest_prompt(question)
+    assert framed.endswith(question) and framed.count(question) == 1
+    assert 'Codex project' in framed and 'no session history' in framed
