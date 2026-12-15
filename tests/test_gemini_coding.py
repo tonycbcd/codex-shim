@@ -86,4 +86,79 @@ async def test_sse_roundtrip(tmp_path, monkeypatch):
             assert call['name'] == ('exec_command' if i % 2 else 'apply_patch')
             output = ['ok','GW_RUST_ERROR E0308 private','ok','GW_RUST_CHECKED'][i]
             body['input'] += [call,dict(type=call['type']+'_output',call_id=call['call_id'],output=output)]
+        body['input'] = [{'role':'user','content':'[gemini-web] '+CODE}]
+        for reply, name, output in [
+            (tool('read', path='calc.py'), 'exec_command', 'old'),
+            (tool('patch', patch=UPDATE), 'apply_patch', 'ok'),
+            (tool('verify'), 'exec_command', 'exit code 0'),
+            (tool('finish', answer='verified'), None, None),
+        ]:
+            r = await client.post('/v1/responses', json=body)
+            assert r.status == 200
+            job = await ws.receive_json(timeout=2)
+            assert 'Tool-calling protocol' in job['prompt'] and TASK not in job['prompt']
+            await ws.send_json({'id': job['id'], 'model': 'auto', 'text': reply})
+            events = [json.loads(l[6:]) for l in (await r.text()).splitlines() if l.startswith('data: {')]
+            assert events[-1]['type'] == 'response.completed'
+            call = events[-1]['response']['output'][0]
+            assert call.get('name') == name
+            if name:
+                body['input'] += [call, dict(type=call['type']+'_output', call_id=call['call_id'], output=output)]
+            else:
+                assert call['content'][0]['text'] == 'verified'
         await ws.close()
+
+
+def tool(name, **args):
+    return json.dumps({'name': name, 'arguments': args})
+
+
+CODE = '/code {"share":true,"edit":["calc.py"],"verify":"python3 -m py_compile calc.py"} repair'
+UPDATE = '*** Begin Patch\n*** Update File: calc.py\n@@\n-old\n+new\n*** End Patch'
+
+
+def test_code_repair_and_recheck():
+    steps = []
+    for i in range(2):
+        current = gc.CodeTurn(CODE, BODY, steps)
+        with pytest.raises(InvalidTurn):
+            current.decode(tool('patch', patch=UPDATE))
+        read = current.decode('tool_call\n' + tool('read', path='calc.py'))
+        steps.append(step(read, 'old\npassword: private'))
+        current = gc.CodeTurn(CODE, BODY, steps)
+        assert 'private' not in current.prompt
+        change = current.decode('Code snippet\n' + tool('patch', patch=UPDATE))
+        steps.append(step(change, 'ok'))
+        verify = gc.CodeTurn(CODE, BODY, steps).decode(tool('verify'))
+        assert verify[2]['cmd'] == 'python3 -m py_compile calc.py'
+        steps.append(step(verify, 'exit code 0' if i else 'SyntaxError'))
+    assert gc.CodeTurn(CODE, BODY, steps).decode(tool('finish', answer='ok')) == 'ok'
+    steps[-1][0]['arguments'] = '{"cmd":"other"}'
+    with pytest.raises(InvalidTurn):
+        gc.CodeTurn(CODE, BODY, steps)
+
+
+@pytest.mark.parametrize('path', ['../out', '/tmp/out', '.env', 'a/.secret', 'private.key'])
+def test_code_paths(path):
+    with pytest.raises(InvalidTurn):
+        gc.CodeTurn(CODE.replace('calc.py', path), BODY, [])
+
+
+def test_code_new_javascript():
+    cmd = '/code {"share":true,"create":["add.js"]} write add function'
+    probe = gc.CodeTurn(cmd, BODY, []).local
+    assert '未写入' in gc.CodeTurn(cmd, BODY, [step(probe, 'exit code 1')]).local
+    preflight = [step(probe, 'GW_NEW_OK')]
+    current = gc.CodeTurn(cmd, BODY, preflight)
+    patch = '*** Begin Patch\n*** Add File: add.js\n+const add = (a,b) => a+b;\n*** End Patch'
+    action = current.decode(tool('patch', patch=patch))
+    assert action[2]['input'] == patch
+    for bad in [tool('verify'), tool('patch', patch=patch.replace('add.js', 'out.js')),
+                tool('patch', patch=patch.replace('+const', '*** Delete File: other\n+const')),
+                tool('patch', patch=patch) + tool('finish', answer='ok'), tool('exec_command', cmd='other')]:
+        with pytest.raises(ValueError):
+            current.decode(bad)
+    with pytest.raises(InvalidTurn):
+        gc.CodeTurn(cmd, BODY, preflight + [step(action, 'ok')]).decode(tool('patch', patch=patch))
+    with pytest.raises(InvalidTurn):
+        gc.CodeTurn(cmd.replace('true', 'false'), BODY, [])

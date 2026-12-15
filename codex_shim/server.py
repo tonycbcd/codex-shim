@@ -3695,12 +3695,17 @@ class ShimServer(DeepSeekMonitor):
             raise web.HTTPBadRequest(text='Gemini Web 本轮问题超过 32000 字符，请缩短后重试。')
         base = self._web_base(request)
         if self._web_auto:
-            if (platform == 'gemini-web' and self._gemini_firefox and os.getenv('SHIM_GEMINI_WEB_CODING') == '1'
-                    and gemini_coding.requested(prompt, body)):
+            coding = (platform == 'gemini-web' and self._gemini_firefox
+                      and os.getenv('SHIM_GEMINI_WEB_CODING') == '1')
+            explicit_code = prompt.startswith('/code ')
+            if explicit_code and not coding:
+                raise web.HTTPBadRequest(text='Gemini Web coding is not enabled for this route')
+            if coding and (explicit_code or gemini_coding.requested(prompt, body)):
                 try:
-                    agent = gemini_coding.RustTurn(prompt, body, steps)
+                    turn = gemini_coding.CodeTurn if explicit_code else gemini_coding.RustTurn
+                    agent = turn(prompt, body, steps)
                 except (ValueError, TypeError):
-                    raise web.HTTPBadRequest(text='Invalid Gemini coding history') from None
+                    raise web.HTTPBadRequest(text='Invalid Gemini coding scope, tools or history') from None
                 return await self._guest_turn(request, platform, prompt, agent)
             if prompt.startswith('/agent ') or steps:
                 try:

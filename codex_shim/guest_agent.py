@@ -80,28 +80,34 @@ def invocation(declared, command=None, patch=None):
     raise InvalidTurn('客户端未声明所需工具，未执行操作。')
 
 
+def parse_scope(prompt, *, coding=False):
+    try:
+        scope, end = json.JSONDecoder().raw_decode(prompt.lstrip())
+    except ValueError:
+        raise InvalidTurn('格式：/agent {"read":["build.log"],"share":true} 分析日志') from None
+    task = prompt.lstrip()[end:].strip()
+    check(task and len(task) <= 6000 and isinstance(scope, dict) and scope.get('share') is True)
+    keys = ('read', 'edit', 'create') if coding else ('hosts', 'commands', 'read', 'edit')
+    check(set(scope) <= set(keys) | ({'share', 'verify'} if coding else {'share'}))
+    for key in keys:
+        values = scope.setdefault(key, [])
+        check(isinstance(values, list) and len(values) <= 12)
+        for v in values:
+            check(isinstance(v, str) and 0 < len(v) <= 1500 and '\x00' not in v and redact(v) == v)
+            if key == 'hosts':
+                check(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,126}', v))
+            if key in ('read', 'edit', 'create'):
+                path = PurePosixPath(v)
+                check(re.fullmatch(r'[\w./ +@-]+', v) and str(path) == v and v != '.' and '..' not in path.parts)
+                check(not any(part.startswith('.') for part in path.parts) and not v.endswith(('.pem', '.key', 'id_rsa', 'id_ed25519')))
+                if coding or key == 'edit':
+                    check(not path.is_absolute() and not v.startswith('-') and v.strip() == v)
+    return scope, task
+
+
 class Turn:
     def __init__(self, prompt, body, steps):
-        try:
-            scope, end = json.JSONDecoder().raw_decode(prompt[7:].lstrip())
-        except ValueError:
-            raise InvalidTurn('格式：/agent {"read":["build.log"],"share":true} 分析日志') from None
-        task = prompt[7:].lstrip()[end:].strip()
-        check(task and len(task) <= 6000 and isinstance(scope, dict) and scope.get('share') is True)
-        check(set(scope) <= {'hosts', 'commands', 'read', 'edit', 'share'})
-        for key in ('hosts', 'commands', 'read', 'edit'):
-            values = scope.setdefault(key, [])
-            check(isinstance(values, list) and len(values) <= 12)
-            for v in values:
-                check(isinstance(v, str) and 0 < len(v) <= 1500 and '\x00' not in v and redact(v) == v)
-                if key == 'hosts':
-                    check(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,126}', v))
-                if key in ('read', 'edit'):
-                    path = PurePosixPath(v)
-                    check(re.fullmatch(r'[\w./ +@-]+', v) and str(path) == v and v != '.' and '..' not in path.parts)
-                    check(not any(part.startswith('.') for part in path.parts) and not v.endswith(('.pem', '.key', 'id_rsa', 'id_ed25519')))
-                    if key == 'edit':
-                        check(not path.is_absolute() and not v.startswith('-') and v.strip() == v)
+        scope, task = parse_scope(prompt[7:])
         self.actions = []
         for host in scope['hosts']:
             for cmd in scope['commands']:
