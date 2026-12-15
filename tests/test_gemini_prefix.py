@@ -643,3 +643,34 @@ async def test_web_concurrent_handoffs(monkeypatch, tmp_path):
         monkeypatch.setattr(web.Request, 'remote', '127.0.0.1')
         await finish(first, one, local, 'answer-one')
         assert not shim._web_pending
+
+
+@pytest.mark.parametrize('remote', [False, True])
+@pytest.mark.parametrize('failure', [False, True])
+async def test_guest_turn(monkeypatch, tmp_path, remote, failure):
+    monkeypatch.setenv('SHIM_GEMINI_WEB_MANUAL', 'proxy')
+    monkeypatch.setenv('SHIM_GEMINI_WEB_AUTO', '1')
+    settings = tmp_path / 'settings.json'
+    settings.write_text('{"customModels": []}')
+    shim = srv.ShimServer(settings, host='127.0.0.1')
+    shim._ds_proxy_ip = '172.17.0.1'
+    if remote:
+        monkeypatch.setattr(web.Request, 'remote', shim._ds_proxy_ip)
+
+    async def guest(prompt):
+        assert prompt == 'hello'
+        if failure:
+            raise RuntimeError('sensitive upstream details')
+        return 'guest answer'
+
+    monkeypatch.setattr(shim, '_guest_answer', guest)
+    async with TestClient(TestServer(shim.app())) as client:
+        r = await client.post('/v1/responses', json={'stream': True, 'input': [
+            {'role': 'user', 'content': 'private history'},
+            {'role': 'user', 'content': '[gemini-web] hello'}]})
+        text = await r.text()
+        assert ('response.completed' in text) == (not failure)
+        assert ('guest answer' in text) == (not failure)
+        assert ('response.failed' in text) == failure
+        assert 'sensitive' not in text and '/gemini-web/' not in text
+        assert not shim._web_pending

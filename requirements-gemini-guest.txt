@@ -1,0 +1,1 @@
+gemini_webapi @ git+https://github.com/HanaokaYuzu/Gemini-API.git@42f89a77308e4f809c399f4899f8c0d830e7b46d

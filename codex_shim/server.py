@@ -682,6 +682,8 @@ class ShimServer(DeepSeekMonitor):
        self._session_platforms: dict[str, str] = {}
        self._gemini_calls = GeminiCalls()
        self._web_pending = {}
+       self._web_auto = os.getenv('SHIM_GEMINI_WEB_AUTO') == '1'
+       self._guest_slots = asyncio.Semaphore(4)
        self._web_enabled = os.getenv('SHIM_GEMINI_WEB_MANUAL') == '1' and host == '127.0.0.1'
        self._web_remote = os.getenv('SHIM_GEMINI_WEB_MANUAL') == 'proxy'
        self._ds_proxy_ip = None
@@ -1304,10 +1306,10 @@ class ShimServer(DeepSeekMonitor):
             client_max_size=64 * 1024 * 1024,
             middlewares=[host_guard_middleware(allowed_hosts)],
         )
-        if self._web_remote and self._ds_proxy_ip:
+        if not self._web_auto and self._web_remote and self._ds_proxy_ip:
             app.router.add_get('/v1/gemini-web/{ticket}', self._web_review)
             app.router.add_post('/v1/gemini-web/{ticket}', self._web_review)
-        if self._web_enabled or self._web_remote:
+        if not self._web_auto and (self._web_enabled or self._web_remote):
             app.router.add_get('/gemini-web/{ticket}', self._web_review)
             app.router.add_post('/gemini-web/{ticket}', self._web_review)
         app.router.add_get("/health", self.health)
@@ -3574,12 +3576,59 @@ class ShimServer(DeepSeekMonitor):
         <form method=post><textarea required name=answer rows=15 cols=80 placeholder=粘贴网页回复></textarea>
         <p><button>仅作为文本返回 Codex</button></p></form>""")
 
+    async def _guest_answer(self, prompt):
+        # Keep third-party dependencies, browser profiles and service secrets apart.
+        proc = await asyncio.create_subprocess_exec(
+            '/opt/codex-gemini-guest/bin/python', '-IB', '/opt/codex-gemini-guest/guest.py',
+            user='nobody', group='nogroup', extra_groups=[], cwd='/',
+            env={'PATH': '/usr/bin:/bin'}, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            data, _ = await proc.communicate(prompt.encode())
+            if proc.returncode or not data.strip():
+                raise RuntimeError('No guest answer')
+            return data.decode()
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+
+    async def _guest_turn(self, request, prompt):
+        if self._guest_slots.locked():
+            raise web.HTTPTooManyRequests(text='Gemini Web 匿名请求繁忙，请稍后重试。')
+        async with self._guest_slots:
+            response = _sse_response()
+            state = ResponsesStreamState('gemini-web')
+            await response.prepare(request)
+            await state.start(response)
+            try:
+                answer = await _await_with_sse_heartbeats(
+                    self._guest_answer(prompt), response, timeout=75, interval=5)
+            except ClientDisconnected:
+                return response
+            except (OSError, RuntimeError, UnicodeError, KeyError) as exc:
+                failed = state._response('failed')
+                failed['error'] = {'code': 'gemini_web_failed', 'message': (
+                    'Gemini Web 匿名请求超时' if isinstance(exc, TimeoutError)
+                    else 'Gemini Web 匿名问答不可用，未切换至付费 API。')}
+                await _write_sse(response, {'type': 'response.failed', 'response': failed})
+            else:
+                await state._text_delta(response, answer)
+                await state.finish(response)
+            return response
+
     async def _web_turn(self, request, body):
         items = body.get('input')
         prompt = self._latest_user_text({'input': items[-1:] if isinstance(items, list) else items})
         if not body.get('stream') or not prompt.strip() or len(prompt) > 32000:
             raise web.HTTPBadRequest(text='Gemini Web requires a streaming text prompt (1–32000 chars)')
         base = self._web_base(request)
+        if self._web_auto:
+            return await self._guest_turn(request, prompt)
         # Reserve without awaiting: a backlog on the proxy must not block loopback.
         if sum(origin == base for _, _, origin in self._web_pending.values()) >= _WEB_PENDING_PER_BASE:
             raise web.HTTPTooManyRequests(text='Gemini Web 人工问答已满，请完成待回复的问题后重试。')
