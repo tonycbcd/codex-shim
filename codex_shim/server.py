@@ -3631,9 +3631,28 @@ class ShimServer(DeepSeekMonitor):
 
     async def _web_turn(self, request, body):
         items = body.get('input')
-        prompt = self._latest_user_text({'input': items[-1:] if isinstance(items, list) else items})
-        if not body.get('stream') or not prompt.strip() or len(prompt) > 32000:
-            raise web.HTTPBadRequest(text='Gemini Web requires a streaming text prompt (1–32000 chars)')
+        if not body.get('stream'):
+            raise web.HTTPBadRequest(text='Gemini Web requires stream=true')
+        if isinstance(items, list):
+            # A reconnect can append the completed manual notice to the original
+            # turn. Never skip a real answer, tool call or a newer user turn.
+            for item in reversed(items):
+                if self._web_auto and isinstance(item, dict):
+                    if item.get('type') == 'reasoning' and not item.get('role'):
+                        continue
+                    if item.get('role') == 'assistant':
+                        notice = self._content_to_debug_text(item.get('content'))
+                        if notice.startswith('Gemini Web 正在等待人工回复。') and '/gemini-web/' in notice:
+                            continue
+                items = [item]
+                break
+            else:
+                items = []
+        prompt = self._latest_user_text({'input': items})
+        if not prompt.strip():
+            raise web.HTTPBadRequest(text='Gemini Web 未找到本轮文本，请重新发送 [gemini-web] 和问题。')
+        if len(prompt) > 32000:
+            raise web.HTTPBadRequest(text='Gemini Web 本轮问题超过 32000 字符，请缩短后重试。')
         base = self._web_base(request)
         if self._web_auto:
             return await self._guest_turn(request, prompt)

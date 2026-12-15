@@ -674,3 +674,31 @@ async def test_guest_turn(monkeypatch, tmp_path, remote, failure):
         assert ('response.failed' in text) == failure
         assert 'sensitive' not in text and '/gemini-web/' not in text
         assert not shim._web_pending
+
+
+async def test_guest_reconnect_after_manual_notice(monkeypatch, tmp_path):
+    monkeypatch.setenv('SHIM_GEMINI_WEB_MANUAL', '1')
+    monkeypatch.setenv('SHIM_GEMINI_WEB_AUTO', '1')
+    settings = tmp_path / 'settings.json'
+    settings.write_text('{"customModels": []}')
+    shim = srv.ShimServer(settings, host='127.0.0.1')
+    seen = []
+
+    async def guest(prompt):
+        seen.append(prompt)
+        return 'automatic answer'
+
+    monkeypatch.setattr(shim, '_guest_answer', guest)
+    history = [{'role': 'user', 'content': '[gpt-6.3-astra] private'}] * 966
+    history.append({'role': 'user', 'content': '[gemini-web] hello'})
+    notice = {'role': 'assistant', 'content': [{'type': 'output_text', 'text':
+              'Gemini Web 正在等待人工回复。请在 5 分钟内打开 http://127.0.0.1:8765/gemini-web/test'}]}
+    async with TestClient(TestServer(shim.app())) as client:
+        for tail in [[notice], [notice, {'type': 'reasoning'}]]:
+            r = await client.post('/v1/responses', json={'stream': True, 'input': history + tail})
+            assert r.status == 200 and 'response.completed' in await r.text()
+        for tail in [{'role': 'assistant', 'content': 'real answer'},
+                     {'type': 'function_call_output', 'output': 'private'}]:
+            r = await client.post('/v1/responses', json={'stream': True, 'input': history + [tail]})
+            assert r.status == 400
+        assert seen == ['hello', 'hello']
