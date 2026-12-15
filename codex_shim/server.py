@@ -678,12 +678,19 @@ class ShimServer(DeepSeekMonitor):
        self._grok_log_handle: Any | None = None
        self._session_platforms: dict[str, str] = {}
        self._gemini_calls = GeminiCalls()
+       self._web_pending = {}
+       self._web_enabled = os.getenv('SHIM_GEMINI_WEB_MANUAL') == '1' and host == '127.0.0.1'
+       self._web_remote = os.getenv('SHIM_GEMINI_WEB_MANUAL') == 'proxy'
        self._ds_proxy_ip = None
        self._session_costs: dict[str, dict[str, Any]] = {}
 
     async def _select_ready_platform(self, request, explicit_platform, body):
         # Check a new selection before committing it, and sticky follow-ups before sending.
         platform = explicit_platform or self._resolve_session_platform(request, None, body)
+        if platform == 'gemini-web':
+            if not self._web_base(request):
+                raise web.HTTPServiceUnavailable(text='Gemini Web manual bridge disabled')
+            return platform  # Never stick a manual turn to a provider session.
         if _is_gemini(platform) and not re.fullmatch(r'gemini(?:-[a-z0-9][a-z0-9._-]{0,119})?', platform):
             raise web.HTTPBadRequest(text='Invalid Gemini model name')
         if _is_gemini(platform) and os.environ.get('SHIM_GEMINI_KEY_FILE'):
@@ -1294,6 +1301,12 @@ class ShimServer(DeepSeekMonitor):
             client_max_size=64 * 1024 * 1024,
             middlewares=[host_guard_middleware(allowed_hosts)],
         )
+        if self._web_remote and self._ds_proxy_ip:
+            app.router.add_get('/v1/gemini-web/{ticket}', self._web_review)
+            app.router.add_post('/v1/gemini-web/{ticket}', self._web_review)
+        if self._web_enabled or self._web_remote:
+            app.router.add_get('/gemini-web/{ticket}', self._web_review)
+            app.router.add_post('/gemini-web/{ticket}', self._web_review)
         app.router.add_get("/health", self.health)
         app.router.add_get("/api/deepseek/status", self.deepseek_status)
         app.router.add_get("/api/deepseek/ready", self.deepseek_ready)
@@ -1776,6 +1789,8 @@ class ShimServer(DeepSeekMonitor):
         # override prefixes retained in older conversation history.
         explicit_platform = requested_platform or prefix_platform or header_platform or None
         platform = await self._select_ready_platform(request, explicit_platform, body)
+        if platform == 'gemini-web':
+            return await self._web_turn(request, body)
         if platform not in DEEPSEEK_ROUTES and not _is_gemini(platform):
             body = await self._maybe_apply_auto_router(body)
         body = self._normalize_explicit_platform_model(body, explicit_platform)
@@ -1926,6 +1941,8 @@ class ShimServer(DeepSeekMonitor):
         header_platform = _prime_loopback_platform(request)
         explicit_platform = requested_platform or prefix_platform or header_platform or None
         platform = await self._select_ready_platform(request, explicit_platform, body)
+        if platform == 'gemini-web':
+            raise web.HTTPBadRequest(text='Gemini Web does not support compaction')
         if platform in DEEPSEEK_ROUTES:
             compact_body = _compact_request_body(body, DEEPSEEK_ROUTES[platform])
             response = await self._deepseek_passthrough(request, compact_body, "/v1/responses")
@@ -3503,6 +3520,8 @@ class ShimServer(DeepSeekMonitor):
 
     def _gemini_route(self, platform="gemini") -> ShimModel:
         """Build a temporary ShimModel for Gemini. Raises 503 if no API key."""
+        if platform == 'gemini-web':
+            raise web.HTTPBadRequest(text='Gemini Web is not an API model')
         api_key = _get_gemini_api_key()
         if not api_key:
             raise web.HTTPServiceUnavailable(
@@ -3520,6 +3539,74 @@ class ShimServer(DeepSeekMonitor):
             base_url=_gemini_base_url(),
             api_key=api_key,
         )
+
+    def _web_base(self, request):
+        if (self._web_enabled or self._web_remote) and request.remote == '127.0.0.1':
+            return f'http://127.0.0.1:{request.transport.get_extra_info("sockname")[1]}'
+        if self._web_remote and self._ds_proxy_ip and request.remote == self._ds_proxy_ip:
+            return 'https://work.match.sh/codex/v1'
+        return None
+
+    async def _web_review(self, request):
+        entry = self._web_pending.get(request.match_info['ticket'])
+        base = self._web_base(request)
+        if not base or not entry or entry[1].done() or entry[2] != base:
+            raise web.HTTPNotFound()
+        prompt, future, _ = entry
+        if request.method == 'POST':
+            if request.headers.get('Origin') != base.removesuffix('/codex/v1'):
+                raise web.HTTPForbidden()
+            answer = (await request.post()).get('answer')
+            if not isinstance(answer, str) or not answer.strip() or len(answer) > 64000 or future.done():
+                raise web.HTTPBadRequest()
+            future.set_result(answer.strip())
+            return web.Response(text='已返回 Codex，可关闭此页。')
+        return web.Response(content_type='text/html', headers={
+            'Cache-Control': 'no-store', 'Referrer-Policy': 'same-origin',
+            'Content-Security-Policy': "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
+        }, text=f"""<!doctype html><meta charset=utf-8><title>Gemini Web</title>
+        <h2>核对本轮问题，移除敏感信息后手动复制</h2>
+        <textarea readonly rows=10 cols=80>{html.escape(prompt)}</textarea>
+        <p><a target=_blank rel=noreferrer href=https://gemini.google.com/>打开 Gemini 网页</a></p>
+        <form method=post><textarea required name=answer rows=15 cols=80 placeholder=粘贴网页回复></textarea>
+        <p><button>仅作为文本返回 Codex</button></p></form>""")
+
+    async def _web_turn(self, request, body):
+        items = body.get('input')
+        prompt = self._latest_user_text({'input': items[-1:] if isinstance(items, list) else items})
+        if not body.get('stream') or not prompt.strip() or len(prompt) > 32000:
+            raise web.HTTPBadRequest(text='Gemini Web requires a streaming text prompt (1–32000 chars)')
+        if self._web_pending:
+            raise web.HTTPConflict(text='A manual Gemini Web turn is already pending')
+        ticket = secrets.token_urlsafe(24)
+        base = self._web_base(request)
+        future = asyncio.get_running_loop().create_future()
+        self._web_pending[ticket] = prompt, future, base
+        response = _sse_response()
+        state = ResponsesStreamState('gemini-web')
+        try:
+            await response.prepare(request)
+            await state.start(response)
+            # codex exec buffers text deltas until the message item is closed.
+            notice = ResponsesStreamState('gemini-web')
+            await notice._text_delta(response, f'Gemini Web 仅支持人工问答，不能执行命令。请在 5 分钟内打开 {base}/gemini-web/{ticket} 手动提交回复。')
+            await notice._close_message(response)
+            state.next_output_index = notice.next_output_index
+            try:
+                answer = await _await_with_sse_heartbeats(future, response, timeout=300, interval=10)
+            except TimeoutError:
+                failed = state._response('failed')
+                failed['error'] = {'code': 'manual_timeout', 'message': 'Gemini Web manual reply timed out'}
+                await _write_sse(response, {'type': 'response.failed', 'response': failed})
+            else:
+                await state._text_delta(response, answer)
+                await state.finish(response)
+        except ClientDisconnected:
+            pass
+        finally:
+            self._web_pending.pop(ticket, None)
+            future.cancel()
+        return response
 
     async def _gemini_passthrough(
         self,

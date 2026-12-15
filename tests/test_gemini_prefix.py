@@ -495,3 +495,77 @@ async def test_gemini_stream_lifecycle(scenario, attempts, success, monkeypatch,
     assert events.count('response.created') == 1
     assert events.count('response.completed') == int(success)
     assert events.count('response.failed') == int(not success)
+
+
+async def test_manual_web_ticket(monkeypatch, tmp_path):
+    import re
+    monkeypatch.setenv('SHIM_GEMINI_WEB_MANUAL', '1')
+    settings = tmp_path / 'settings.json'
+    settings.write_text('{"customModels": []}')
+    shim = srv.ShimServer(settings, host='127.0.0.1')
+    body = {'model': 'gpt-5', 'stream': True, 'input': [
+        {'role': 'user', 'content': 'private history'},
+        {'role': 'user', 'content': '[gemini-web] <test>'}]}
+    async with TestClient(TestServer(shim.app())) as client:
+        r = await client.post('/v1/responses', json=body)
+        assert r.status == 200
+        while line := await r.content.readline():
+            match = re.search(r'/gemini-web/[A-Za-z0-9_-]+', line.decode())
+            if match:
+                break
+        assert match
+        path = match[0]
+        page = await (await client.get(path)).text()
+        assert '&lt;test&gt;' in page and 'private history' not in page
+        assert (await client.post(path, data={'answer': 'wrong'})).status == 403
+        origin = str(client.make_url('/')).rstrip('/')
+        reply = await client.post(path, data={'answer': '739'}, headers={'Origin': origin})
+        assert reply.status == 200
+        result = (await r.read()).decode()
+        assert '739' in result and 'response.completed' in result and 'function_call' not in result
+        assert (await client.get(path)).status == 404
+        assert not shim._web_pending
+    assert not srv.ShimServer(settings, host='0.0.0.0')._web_enabled
+
+
+async def test_web_never_becomes_google_api_model(monkeypatch, tmp_path):
+    monkeypatch.delenv('SHIM_GEMINI_WEB_MANUAL', raising=False)
+    monkeypatch.setenv('GEMINI_API_KEY', 'fake')
+    settings = tmp_path / 'settings.json'
+    settings.write_text('{"customModels": []}')
+    shim = srv.ShimServer(settings)
+    with pytest.raises(web.HTTPBadRequest):
+        shim._gemini_route('gemini-web')
+    async with TestClient(TestServer(shim.app())) as client:
+        for path in ['/v1/responses', '/v1/responses/compact']:
+            resp = await client.post(path, json={'input': '[gemini-web] test', 'stream': True})
+            assert resp.status == 503 and 'manual bridge disabled' in await resp.text()
+
+
+async def test_web_proxy_turn(monkeypatch, tmp_path):
+    import re
+    monkeypatch.setenv('SHIM_GEMINI_WEB_MANUAL', 'proxy')
+    settings = tmp_path / 'settings.json'
+    settings.write_text('{"customModels": []}')
+    shim = srv.ShimServer(settings, host='0.0.0.0')
+    shim._ds_proxy_ip = '172.17.0.1'
+    monkeypatch.setattr(web.Request, 'remote', '172.17.0.1')
+    async with TestClient(TestServer(shim.app())) as client:
+        data = {'input': '[gemini-web] synthetic', 'stream': True}
+        r = await client.post('/v1/responses', json=data)
+        assert r.status == 200
+        while line := await r.content.readline():
+            match = re.search(r'https://work\.match\.sh/codex(/v1/gemini-web/[\w-]+)', line.decode())
+            if match:
+                break
+        assert match
+        path = match[1]
+        assert 'synthetic' in await (await client.get(path)).text()
+        monkeypatch.setattr(web.Request, 'remote', '192.0.2.1')
+        assert (await client.get(path, headers={'X-Forwarded-For': shim._ds_proxy_ip})).status == 404
+        monkeypatch.setattr(web.Request, 'remote', shim._ds_proxy_ip)
+        reply = await client.post(path, data={'answer': '619'}, headers={'Origin': 'https://work.match.sh'})
+        assert reply.status == 200
+        output = (await r.read()).decode()
+        assert '619' in output and 'response.completed' in output
+        assert (await client.get(path)).status == 404
