@@ -2343,6 +2343,8 @@ class ShimServer(DeepSeekMonitor):
         await response.prepare(request)
         await _safe_write(response, b": codex-shim connected\n\n")
 
+        failure_detail = "Explicit ChatGPT model failed; provider fallback is disabled"
+
         async def fail_explicit_model(_message: str) -> web.StreamResponse:
             failed = {
                 "type": "response.failed",
@@ -2355,7 +2357,7 @@ class ShimServer(DeepSeekMonitor):
                     "model": response_model_override or original_client_model,
                     "error": {
                         "code": "explicit_model_failed",
-                        "message": "Explicit ChatGPT model failed; provider fallback is disabled",
+                        "message": failure_detail,
                     },
                     "incomplete_details": None,
                     "output": [],
@@ -2470,6 +2472,12 @@ class ShimServer(DeepSeekMonitor):
                             forwarded = repaired
                             print(f'[shim] Retrying same model after reasoning rejection ({history_retries}/2)', flush=True)
                             continue
+                    if upstream.status == 400 and upstream_model is not None:
+                        # Report only a validated field path, never upstream text or history.
+                        missing = re.search(r"Missing required parameter: '(input\[[0-9]{1,7}\]\.content)'", err_text)
+                        if missing:
+                            failure_detail = (f"ChatGPT HTTP 400: missing {missing[1]}; "
+                                              "provider fallback is disabled")
                     print(f"\n{'='*60}", flush=True)
                     print(f"[shim] ⚠️  ChatGPT FAILED (status {upstream.status}) for {try_model}", flush=True)
                     print(f"[shim] Error: {err_text[:150]}", flush=True)
@@ -7562,6 +7570,9 @@ def _truncate_tool_output(item: dict[str, Any], max_len: int) -> None:
                 item["text"] = truncated
 
 
+_CHATGPT_MESSAGE_ROLES = frozenset({'user', 'assistant', 'system', 'developer'})
+
+
 def _sanitize_chatgpt_passthrough_body(body: dict[str, Any]) -> dict[str, Any]:
     sanitized = _sanitize_chatgpt_passthrough_value(body)
     if not isinstance(sanitized, dict):
@@ -7582,10 +7593,10 @@ def _sanitize_chatgpt_passthrough_body(body: dict[str, Any]) -> dict[str, Any]:
             has_content = "content" in item
             content_val = item.get("content")
             item_role = str(item.get("role") or "")
-            # Treat items with role=user/assistant/system and no explicit type
+            # Treat items with a message role and no explicit type
             # as message items — some Codex/Claude histories omit type="message".
             _is_message_item = item_type == "message" or (
-                not item_type and item_role in {"user", "assistant", "system"}
+                not item_type and item_role in _CHATGPT_MESSAGE_ROLES
             )
             if _is_message_item:
                 # Responses API requires message.content to exist. Some
@@ -7623,7 +7634,7 @@ def _sanitize_chatgpt_passthrough_value(value: Any) -> Any:
             _item_type = str(value.get("type") or "")
             _item_role = str(value.get("role") or "")
             _is_message = _item_type == "message" or (
-                not _item_type and _item_role in {"user", "assistant", "system"}
+                not _item_type and _item_role in _CHATGPT_MESSAGE_ROLES
             )
             if _is_message and not _item_id.startswith("msg_"):
                 suffix = _item_id[3:] if _item_id.startswith("fc_") else _item_id
@@ -7667,7 +7678,7 @@ def _sanitize_chatgpt_passthrough_value(value: Any) -> Any:
         # Items with role=user/assistant/system (but no explicit type) are also
         # message items — some Codex/Claude histories omit the "type" field.
         _is_message_item = item_type == "message" or (
-            not item_type and item_role in {"user", "assistant", "system"}
+            not item_type and item_role in _CHATGPT_MESSAGE_ROLES
         )
         if _is_message_item:
             # message items: keep content as-is (user/assistant text lives here)

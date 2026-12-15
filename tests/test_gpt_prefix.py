@@ -108,6 +108,7 @@ def _sse_json_events(text):
     [
         (403, "<html><body>SECRET-UPSTREAM-DENIAL</body></html>"),
         (400, "unknown model"),
+        (400, "Missing required parameter: 'input[106].content'. SECRET-UPSTREAM-DENIAL"),
         (429, "at capacity"),
     ],
 )
@@ -152,7 +153,9 @@ async def test_explicit_model_error_never_switches(monkeypatch, tmp_path, status
         assert failed[0]["response"]["status"] == "failed"
         assert failed[0]["response"]["error"] == {
             "code": "explicit_model_failed",
-            "message": "Explicit ChatGPT model failed; provider fallback is disabled",
+            "message": ("ChatGPT HTTP 400: missing input[106].content; provider fallback is disabled"
+                        if 'input[106]' in error else
+                        "Explicit ChatGPT model failed; provider fallback is disabled"),
         }
         assert failed[0]["response"]["output"] == []
         assert error not in text
@@ -253,3 +256,14 @@ def test_astra_repeated_decryption_failure_preserves_visible_history():
     assert srv._recover_encrypted_history(first, error(0), repeated=True) is None
     assert srv._recover_encrypted_history(first, 'unrelated', repeated=True) is None
     assert srv._recover_encrypted_history(first, error(1), repeated=True) == dict(body, input=visible)
+
+
+@pytest.mark.parametrize('content', ['rules', [{'type': 'input_text', 'text': 'rules'}], None])
+def test_astra_implicit_developer_history(content):
+    history = [{'type': 'message', 'role': 'user', 'content': 'test'} for _ in range(125)]
+    history[106] = {'role': 'developer', 'content': content, 'id': 'invalid-id'}
+    history[107] = {'type': 'function_call', 'content': 'invalid', 'name': 'exec'}
+    result = srv._sanitize_chatgpt_passthrough_body({'input': history})['input']
+    assert result[106] == {'role': 'developer', 'content': content or [], 'id': 'msg_invalid-id'}
+    assert 'content' not in result[107]
+    assert len(result) == 125
