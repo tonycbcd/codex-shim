@@ -718,6 +718,23 @@ an unauthenticated local reverse proxy.
 
 Both `first_platform` and `[chatgpt]` prefix are stripped before forwarding to upstream APIs.
 
+### `[chatgpt-web]` Firefox temporary chat
+
+Prefix a turn with `[chatgpt-web]` to route `/v1/responses` through the local
+Firefox extension in `firefox-chatgpt/` and a temporary `chatgpt.com` chat
+instead of the ChatGPT API. This uses the logged-in browser session and does
+not consume API tokens.
+
+Configure the bridge with `SHIM_CHATGPT_FIREFOX_KEY_FILE` and, when using a
+dedicated pairing listener, `SHIM_CHATGPT_FIREFOX_PORT`. Without a port, the
+WebSocket endpoint is mounted on the main shim app. `firefox-chatgpt/prepare.py`
+stages a private extension directory and reuses an existing key or creates one
+with mode `0600`.
+
+Only streamed text on `/v1/responses` is supported. Native tools/function calls
+and `/v1/responses/compact` are not supported. Failures are returned explicitly
+and never fall back to the ChatGPT API or another model.
+
 ---
 
 ## Cursor/Composer passthrough (subscription)

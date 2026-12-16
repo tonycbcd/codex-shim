@@ -34,7 +34,7 @@ from . import deepseek_status as ds
 from .firefox_runtime import FirefoxHeartbeat, configure_heartbeat_log
 from .deepseek_monitor import DeepSeekMonitor
 from .deepseek_tools import CodexTools
-from . import guest_progress, guest_agent, gemini_firefox, gemini_coding
+from . import guest_progress, guest_agent, gemini_firefox, chatgpt_firefox, gemini_coding
 from .gemini_guest import guest_prompt
 from .gemini_context import excerpts
 from .deepseek_transport import LocalResponses, OfficialResponses, read_key
@@ -688,6 +688,8 @@ class ShimServer(DeepSeekMonitor):
        self._web_auto = os.getenv('SHIM_GEMINI_WEB_AUTO') == '1'
        key_file = os.getenv('SHIM_GEMINI_FIREFOX_KEY_FILE')
        self._gemini_firefox = gemini_firefox.Bridge(Path(key_file).read_text().strip()) if key_file else None
+       chatgpt_key_file = os.getenv('SHIM_CHATGPT_FIREFOX_KEY_FILE')
+       self._chatgpt_firefox = chatgpt_firefox.Bridge(Path(chatgpt_key_file).read_text().strip()) if chatgpt_key_file else None
        self._guest_slots = asyncio.Semaphore(4)
        self._web_enabled = os.getenv('SHIM_GEMINI_WEB_MANUAL') == '1' and host == '127.0.0.1'
        self._web_remote = os.getenv('SHIM_GEMINI_WEB_MANUAL') == 'proxy'
@@ -709,6 +711,15 @@ class ShimServer(DeepSeekMonitor):
     async def _select_ready_platform(self, request, explicit_platform, body):
         # Check a new selection before committing it, and sticky follow-ups before sending.
         platform = explicit_platform or self._resolve_session_platform(request, None, body)
+        if chatgpt_firefox.is_web(platform):
+            if platform not in chatgpt_firefox.ROUTES:
+                raise web.HTTPBadRequest(text='Unknown ChatGPT Web mode')
+            if request.remote not in ('127.0.0.1', '::1') and not (
+                    self._ds_proxy_ip and request.remote == self._ds_proxy_ip):
+                raise web.HTTPForbidden(text='ChatGPT Web requires a trusted proxy')
+            if not self._chatgpt_firefox or self._chatgpt_firefox.socket is None:
+                raise web.HTTPServiceUnavailable(text='Firefox ChatGPT 扩展未连接')
+            return self._resolve_session_platform(request, explicit_platform, body)
         if gemini_firefox.is_web(platform):
             if platform not in gemini_firefox.ROUTES and platform != 'gemini-web-guest':
                 raise web.HTTPBadRequest(text='Unknown Gemini Web mode')
@@ -1315,6 +1326,8 @@ class ShimServer(DeepSeekMonitor):
         )
         if self._gemini_firefox and self._web_auto:
             self._gemini_firefox.mount(app, os.getenv('SHIM_GEMINI_FIREFOX_PORT'))
+        if self._chatgpt_firefox:
+            self._chatgpt_firefox.mount(app, os.getenv('SHIM_CHATGPT_FIREFOX_PORT'))
         if not self._web_auto and self._web_remote and self._ds_proxy_ip:
             app.router.add_get('/v1/gemini-web/{ticket}', self._web_review)
             app.router.add_post('/v1/gemini-web/{ticket}', self._web_review)
@@ -1798,6 +1811,8 @@ class ShimServer(DeepSeekMonitor):
         platform = await self._select_ready_platform(request, explicit_platform, body)
         if gemini_firefox.is_web(platform):
             return await self._web_turn(request, body, platform)
+        if chatgpt_firefox.is_web(platform):
+            return await self._chatgpt_web_turn(request, body, platform)
         if platform not in DEEPSEEK_ROUTES and not _is_gemini(platform):
             body = await self._maybe_apply_auto_router(body)
         body = self._normalize_explicit_platform_model(body, platform)
@@ -1947,6 +1962,8 @@ class ShimServer(DeepSeekMonitor):
         platform = await self._select_ready_platform(request, explicit_platform, body)
         if gemini_firefox.is_web(platform):
             raise web.HTTPBadRequest(text='Gemini Web does not support compaction')
+        if chatgpt_firefox.is_web(platform):
+            raise web.HTTPBadRequest(text='ChatGPT Web does not support compaction')
         if platform in DEEPSEEK_ROUTES:
             compact_body = _compact_request_body(body, DEEPSEEK_ROUTES[platform])
             response = await self._deepseek_passthrough(request, compact_body, "/v1/responses")
@@ -3603,6 +3620,44 @@ class ShimServer(DeepSeekMonitor):
                 except ProcessLookupError:
                     pass
                 await proc.wait()
+
+    async def _chatgpt_web_turn(self, request, body, platform):
+        if not body.get('stream'):
+            raise web.HTTPBadRequest(text='ChatGPT Web requires stream=true')
+        prompt = self._latest_user_text(body)
+        if not prompt.strip():
+            raise web.HTTPBadRequest(text='ChatGPT Web 未找到本轮文本，请重新发送 [chatgpt-web] 和问题。')
+        if len(prompt) > 32000:
+            raise web.HTTPBadRequest(text='ChatGPT Web 本轮问题超过 32000 字符，请缩短后重试。')
+        bridge = self._chatgpt_firefox
+        if not bridge or bridge.socket is None:
+            raise web.HTTPServiceUnavailable(text='Firefox ChatGPT 扩展未连接')
+        if bridge.slots.locked():
+            raise web.HTTPTooManyRequests(text='ChatGPT Web 请求繁忙，请稍后重试。')
+        async with bridge.slots:
+            response = _sse_response()
+            state = ResponsesStreamState(platform)
+            await response.prepare(request)
+            await state.start(response)
+            try:
+                answer = await _await_with_sse_heartbeats(
+                    bridge.answer(platform, prompt), response, timeout=180, interval=5)
+            except ClientDisconnected:
+                return response
+            except (OSError, asyncio.TimeoutError, TimeoutError, RuntimeError, UnicodeError, KeyError) as exc:
+                if isinstance(exc, chatgpt_firefox.BridgeError):
+                    message = str(exc)
+                elif isinstance(exc, TimeoutError):
+                    message = 'ChatGPT Web 请求超时，请勿重复提交'
+                else:
+                    message = 'ChatGPT Web 问答不可用，未回退到 ChatGPT API 或其他模型。'
+                failed = state._response('failed')
+                failed['error'] = {'code': 'chatgpt_web_failed', 'message': message}
+                await _write_sse(response, {'type': 'response.failed', 'response': failed})
+            else:
+                await state._text_delta(response, answer)
+                await state.finish(response)
+            return response
 
     async def _guest_turn(self, request, platform, prompt, agent=None, context=""):
         bridge = self._gemini_firefox if platform in gemini_firefox.ROUTES else None
@@ -6461,6 +6516,7 @@ def _check_and_strip_platform_prefix(body: dict[str, Any], *, latest_only=False)
     - "deepseek-pro" for [deepseek-pro]
     - "deepseek-flash" for [deepseek-flash] or [deepseek-v4.1-flash]
     - "chatgpt" for [chatgpt]
+    - "chatgpt-web" for [chatgpt-web]
     - "chatgpt-5.4" for [chatgpt-5.4]
     - "chatgpt-5.5" for [chatgpt-5.5]
     - "chatgpt-5.6" for [chatgpt-5.6]
@@ -6474,7 +6530,7 @@ def _check_and_strip_platform_prefix(body: dict[str, Any], *, latest_only=False)
     """
     import re
     prefix_pattern = re.compile(
-        r'\A[ \t]*\[(gpt-[a-z0-9][a-z0-9._-]*|deepseek-flash|deepseek-v4\.1-flash|deepseek-pro|deepseek|chatgpt-6|chatgpt-5\.6|chatgpt-5\.5|chatgpt-5\.4|chatgpt|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi|grok-4\.6|grok-build|grok|gemini)\][ \t]*',
+        r'\A[ \t]*\[(gpt-[a-z0-9][a-z0-9._-]*|deepseek-flash|deepseek-v4\.1-flash|deepseek-pro|deepseek|chatgpt-web|chatgpt-6|chatgpt-5\.6|chatgpt-5\.5|chatgpt-5\.4|chatgpt|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi|grok-4\.6|grok-build|grok|gemini)\][ \t]*',
         re.IGNORECASE,
     )
     # Codex's editor integration wraps the real prompt in an IDE context
@@ -6520,7 +6576,7 @@ def _check_and_strip_platform_prefix(body: dict[str, Any], *, latest_only=False)
             gem = re.match(r'\A[ \t]*\[([a-z0-9.`_-]{1,160})\][ \t]*', remaining, re.I)
             if gem:
                 candidate = gem[1].replace('`', '').lower()
-                if re.fullmatch(r'gemini(?:-[a-z0-9][a-z0-9._-]{0,119})?', candidate):
+                if re.fullmatch(r'(?:gemini|chatgpt-web)(?:-[a-z0-9][a-z0-9._-]{0,119})?', candidate):
                     last_platform = candidate
                     remaining = remaining[gem.end():]
                     continue
@@ -6535,7 +6591,7 @@ def _check_and_strip_platform_prefix(body: dict[str, Any], *, latest_only=False)
 
     def strip_request_prefixes(text: str) -> tuple[str, str | None]:
         # Codex can paste the entire manual handoff as a Markdown code block.
-        fenced = re.fullmatch(r'```[ \t]*\r?\n[ \t]*\[(gemini-web(?:-[a-z0-9._-]+)?)\][ \t]+(.+?)\r?\n```',
+        fenced = re.fullmatch(r'```[ \t]*\r?\n[ \t]*\[((?:gemini-web|chatgpt-web)(?:-[a-z0-9._-]+)?)\][ \t]+(.+?)\r?\n```',
                               text.strip(), re.I | re.S)
         if fenced and '```' not in fenced[2]:
             return fenced[2], fenced[1].lower()
