@@ -26,7 +26,7 @@ def excerpts(items):
         if not isinstance(text, str) or len(text) > 3000 or _EXCLUDE.search(text):
             continue
         text = re.sub(r'^\s*\[[\w.-]+\]\s+', '', text).strip()
-        if text and not text.startswith(('/code ', '/agent ', '允许共享并修改')):
+        if text and not text.startswith(('/code ', '/auto ', '/agent ', '允许共享并修改')):
             recent.append({'role': role, 'text': redact(text)[:650]})
         if len(recent) == 6:
             break

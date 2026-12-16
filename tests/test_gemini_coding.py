@@ -419,3 +419,54 @@ def test_project_search_then_repair(autonomous):
     assert turn().local == verify
     steps.append(step(verify, 'exit code 0'))
     assert set(turn().allowed) == {'finish'}
+
+
+AUTO = '/auto 改进加法，保留原有接口'
+
+
+def test_auto_repair_loop(autonomous):
+    steps = []
+    def turn():
+        return gc.coding_turn(AUTO, BODY, steps)
+
+    probe = turn().local
+    assert gc.coding_turn('允许共享并修改当前项目并运行测试，改进加法', BODY, []).local == probe
+    steps.append(step(probe, 'GW_PROJECT=["calc.py","test_calc.py"]'))
+    verify = turn().local
+    steps.append(step(verify, 'Process exited with code 0\n' + 'x' * 5000))
+    assert 'read' in turn().allowed and 'patch' not in turn().allowed
+    for query in ('main', 'add'):
+        steps.append(step(turn().decode(tool('explore', query=query)), 'GW_HITS={"calc.py":"1 old"}'))
+    for attempt in range(4):
+        assert 'patch' not in turn().allowed
+        steps.append(step(turn().decode(tool('read', path='calc.py')), 'old'))
+        with pytest.raises(InvalidTurn):
+            turn().decode(tool('read', path='calc.py'))
+        patch = turn().decode(tool('patch', patch=UPDATE))
+        steps.append(step(patch, 'Done'))
+        assert turn().local == verify
+        steps.append(step(verify, 'exit code 1'))
+    assert len(steps) == gc.AUTO_STEPS and '仍失败' in turn().local
+    steps[-1] = step(verify, 'exit code 0')
+    assert set(turn().allowed) == {'finish'}
+    assert '4 个补丁' in turn().decode(tool('finish', answer='完成'))
+    steps.append(step(verify, 'exit code 0'))
+    with pytest.raises(InvalidTurn):
+        turn()
+
+
+def test_auto_guardrails(autonomous, monkeypatch):
+    from codex_shim import guest_agent, gemini_context
+    assert not gemini_context.excerpts([{'role':'user', 'content':AUTO}])
+    assert isinstance(gc.coding_turn('如何改进加法？', BODY, []), gc.ResearchTurn)
+    steps = [step(gc.coding_turn(AUTO, BODY, []).local, 'GW_PROJECT=["calc.py","test_calc.py"]')]
+    verify = gc.coding_turn(AUTO, BODY, steps).local
+    for result in ('denied', 'still running', 'exit code 0\nexit code 1'):
+        assert isinstance(gc.coding_turn(AUTO, BODY, steps + [step(verify, result)]).local, str)
+    monkeypatch.delenv('SHIM_GEMINI_WEB_AUTONOMOUS')
+    assert '未启用' in gc.coding_turn(AUTO, BODY, []).local
+    items = [{'type':kind, 'call_id':'call_gwa_' + 'a'*32}
+             for _ in range(9) for kind in ('function_call','function_call_output')]
+    with pytest.raises(InvalidTurn):
+        guest_agent.split(items)
+    assert len(guest_agent.split(items, limit=gc.AUTO_STEPS)[1]) == 9

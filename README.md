@@ -1389,3 +1389,23 @@ Client approvals still apply. `/graph` remains a single targeted lookup.
 In the authorized project repair flow, failed tests also allow searches when
 there is room for a read, patch and retest. Hits never authorize edits or
 replace reading the approved file. Explicit `/code` scopes stay isolated.
+
+### Gemini Web autonomous edits (opt-in)
+
+With all the switches above, explicitly authorize a **single turn**:
+
+```
+[gemini-web] /auto Fix rounding in both pricing modules and preserve the public API.
+[gemini-web] 允许共享并修改当前项目并运行测试，修复两个模块中不一致的舍入逻辑。
+```
+
+Use only on a trusted client checkout. This permits sharing discovered code
+and test output with Gemini Web, editing existing source files, and running
+project tests (which can execute project code). Review client approvals.
+A plain question or earlier `/auto` does not grant this permission.
+The agent starts with discovery and baseline tests, can search CodeGraph,
+reads files before patching and reruns tests after every patch. It can keep
+working even when baseline tests pass. Limits per task: 16 client calls,
+2 searches, 4 single-file patches. The discovered scope includes up to 12
+editable sources and 12 read-only test files. Use `/code` for explicit
+paths, new files or another test command. Stopping does not roll back edits.

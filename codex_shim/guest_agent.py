@@ -26,7 +26,7 @@ def redact(value):
                      else line for line in text.splitlines())[-3500:]
 
 
-def split(items):
+def split(items, *, limit=8):
     if not isinstance(items, list):
         return items, []
     i = len(items)
@@ -42,7 +42,7 @@ def split(items):
               and result.get('call_id') == call['call_id'])
         steps.append((call, result.get('output', '')))
         i -= 2
-        check(len(steps) <= 8)
+        check(len(steps) <= limit)
     return items[:i], steps[::-1]
 
 

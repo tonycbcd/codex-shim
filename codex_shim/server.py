@@ -3653,7 +3653,7 @@ class ShimServer(DeepSeekMonitor):
         if not body.get('stream'):
             raise web.HTTPBadRequest(text='Gemini Web requires stream=true')
         try:
-            items, steps = guest_agent.split(items) if self._web_auto else (items, [])
+            items, steps = guest_agent.split(items, limit=gemini_coding.AUTO_STEPS) if self._web_auto else (items, [])
         except guest_agent.InvalidTurn as exc:
             raise web.HTTPBadRequest(text=str(exc)) from None
         prior = []
@@ -3690,7 +3690,10 @@ class ShimServer(DeepSeekMonitor):
                 context = excerpts(prior)
             coding = (platform == 'gemini-web' and self._gemini_firefox
                       and os.getenv('SHIM_GEMINI_WEB_CODING') == '1')
-            explicit_code = prompt.startswith(('/code ', gemini_coding.CONSENT))
+            auto_task = gemini_coding.auto_task(prompt)
+            if len(steps) > 8 and not (coding and auto_task):
+                raise web.HTTPBadRequest(text='Guest tool budget exceeded')
+            explicit_code = bool(auto_task) or prompt.startswith(('/code ', gemini_coding.CONSENT))
             if explicit_code and not coding:
                 raise web.HTTPBadRequest(text='Gemini Web coding is not enabled for this route')
             if coding:
