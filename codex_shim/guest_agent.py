@@ -50,17 +50,28 @@ def tools(body):
     check(body.get('tool_choice') in (None, 'auto'))
     declared = list(body.get('tools') or [])
     items = body.get('input')
+    # Lite prefixes the current tools before replayed history. Only adjacent
+    # declaration blocks belong together. Older clients append a single block.
     if isinstance(items, list):
-        for item in reversed(items):
-            if isinstance(item, dict) and item.get('role') == 'developer' and item.get('type') == 'additional_tools':
+        def block(item):
+            return (isinstance(item, dict) and item.get('role') == 'developer'
+                    and item.get('type') == 'additional_tools')
+
+        if items and block(items[0]):
+            for item in items:
+                if not block(item):
+                    break
                 declared.extend(item.get('tools') or [])
-                break
+        else:
+            latest = next((item for item in reversed(items) if block(item)), {})
+            declared.extend(latest.get('tools') or [])
     result = set()
     for entry in declared:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or entry.get('defer_loading'):
             continue
         if entry.get('type') == 'namespace' and entry.get('name') == 'functions':
-            result.update(('functions', t.get('type'), t.get('name')) for t in entry.get('tools', []) if isinstance(t, dict))
+            result.update(('functions', t.get('type'), t.get('name')) for t in entry.get('tools', [])
+                          if isinstance(t, dict) and not t.get('defer_loading'))
         else:
             result.add((None, entry.get('type'), entry.get('name')))
     return result

@@ -3,6 +3,8 @@ import json
 import re
 import shlex
 
+from .guest_agent import tools
+
 
 # Runs under the caller's Codex sandbox, not on the shim host. Never emit file text.
 _PROBE = '''import json, os, stat
@@ -33,21 +35,12 @@ def requested(prompt):
 def command(body):
     if body.get('tool_choice') not in (None, 'auto'):
         return None
-    tools = body.get('tools') or []
-    items = body.get('input')
-    if isinstance(items, list):
-        for item in reversed(items):
-            if isinstance(item, dict) and item.get('type') == 'additional_tools' and item.get('role') == 'developer':
-                tools = tools + item.get('tools', [])
-                break
-    for tool in tools:
-        if tool.get('type') == 'function' and tool.get('name') == 'exec_command':
-            return {'name': 'exec_command', 'arguments': json.dumps({'cmd': _COMMAND, 'login': False})}
-        if tool.get('type') == 'namespace' and tool.get('name') == 'functions':
-            members = {(t.get('type'), t.get('name')) for t in tool.get('tools', [])}
-            if {('custom', 'exec'), ('function', 'exec_command')} <= members:
-                raw = 'text(await tools.exec_command(' + json.dumps({'cmd': _COMMAND, 'login': False}) + '))'
-                return {'name': 'exec', 'arguments': json.dumps({'input': raw}), 'namespace': 'functions'}
+    declared = tools(body)
+    if (None, 'function', 'exec_command') in declared:
+        return {'name': 'exec_command', 'arguments': json.dumps({'cmd': _COMMAND, 'login': False})}
+    if {('functions', 'custom', 'exec'), ('functions', 'function', 'exec_command')} <= declared:
+        raw = 'text(await tools.exec_command(' + json.dumps({'cmd': _COMMAND, 'login': False}) + '))'
+        return {'name': 'exec', 'arguments': json.dumps({'input': raw}), 'namespace': 'functions'}
     return None
 
 

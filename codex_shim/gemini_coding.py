@@ -21,10 +21,13 @@ def requested(prompt, body):
     return can_edit(tools(body))
 
 
+def can_run(declared):
+    return ((None, 'function', 'exec_command') in declared or
+            {('functions', 'custom', 'exec'), ('functions', 'function', 'exec_command')} <= declared)
+
+
 def can_edit(declared):
-    return (any(ns in (None, 'functions') and t == 'custom' and n == 'apply_patch' for ns, t, n in declared) and
-            ((None, 'function', 'exec_command') in declared or
-             {('functions', 'custom', 'exec'), ('functions', 'function', 'exec_command')} <= declared))
+    return can_run(declared) and any((ns, 'custom', 'apply_patch') in declared for ns in (None, 'functions'))
 
 
 def lines(text, prefix):
@@ -368,7 +371,8 @@ def go_patch(src, old=''):
 class GoPort:
     def __init__(self, task, body, steps):
         self.declared = tools(body)
-        invocation(self.declared, patch='')
+        self.editable = can_edit(self.declared)
+        check(self.editable or len(steps) <= 1)
         self.local = invocation(self.declared, command=_PORT_READ, max_tokens=24000)
         self.src = ''
         check(len(steps) <= 5)
@@ -386,7 +390,9 @@ class GoPort:
             check((call.get('name'), call.get('namespace'), actual) == expected)
             if not i:
                 match = re.search(r'(?m)^GW_SOURCE=(.*)\r?\nGW_END=([a-f0-9]{64})\r?$', result)
-                if not match:
+                if 'bwrap: No permissions' in result and not match:
+                    self.local = 'Codex 沙箱无法启动（bwrap 无权创建命名空间），未读取 Rust 源码。'
+                elif not match:
                     self.local = ('未创建文件：go-port 已存在。' if 'GW_EXISTS' in result else
                                   '未取得完整 Rust 源码。请确认唯一 main.rs、多文件项目的 CodeGraph 索引及命中范围（最多 6 文件、22 KB），或用 /code 指定文件。')
                 else:
@@ -427,6 +433,8 @@ class GoPort:
         src = re.sub(r'^(?:```(?:go|golang)?|go(?:lang)?)\s*\n','',text.strip(),flags=re.I).removesuffix('```').strip()+'\n'
         check(len(src)<=30000 and re.match(r'(?s)(?:(?://[^\n]*\n)|\s)*package main\b',src)
               and not re.search(r'(?m)^\s*(?:\*\*\*|//go:)|\x00|```|\r',src))
+        if not self.editable:
+            return '客户端未提供可用的 apply_patch，以下 Go 源码未写入、未编译。\n```go\n' + src + '```'
         return invocation(self.declared, patch=go_patch(src,self.src))
 
 
@@ -442,8 +450,15 @@ def coding_turn(prompt, body, steps):
     if ((indexed or os.getenv('SHIM_GEMINI_WEB_GO_PORT') == '1')
             and len(prompt) <= 200 and _PORT.fullmatch(prompt.strip())
             and re.search('重新|重写|复刻|一样|相同|等价|同样|之前|原来', prompt)):
-        if body.get('tool_choice') not in (None, 'auto') or not can_edit(tools(body)):
-            return Notice('无法重写：当前 Codex 客户端未提供可用的 exec_command 和 apply_patch。请在项目目录启用工具后重试。')
+        if body.get('tool_choice') not in (None, 'auto'):
+            return Notice('本轮 tool_choice 限制了自动调用，未读取或修改项目。')
+        declared = tools(body)
+        if not can_edit(declared):
+            flags = sorted((ns or '-', kind if kind in ('custom', 'function') else '?', name)
+                           for ns, kind, name in declared if name in ('exec', 'exec_command', 'apply_patch', 'shell_command'))
+            print(f'[gemini-web] go-port tools={len(declared)} names={flags} run={can_run(declared)}', flush=True)
+        if not can_run(declared):
+            return Notice('本轮未提供可用的 exec_command，无法读取 Rust 源码。请检查客户端工具声明或粘贴源码。')
         return GoPort(prompt, body, steps)
     if (indexed and autonomous() and not prompt.startswith(('/', CONSENT)) and len(prompt) <= 3500
             and not guest_progress.requested(prompt) and not requested(prompt, body)
@@ -476,8 +491,7 @@ def coding_turn(prompt, body, steps):
     if (indexed and autonomous() and not guest_progress.requested(prompt)
             and not prompt.startswith('/') and len(prompt) <= 3500):
         declared = tools(body)
-        if ((None, 'function', 'exec_command') in declared or
-                {('functions', 'custom', 'exec'), ('functions', 'function', 'exec_command')} <= declared):
+        if can_run(declared):
             return ResearchTurn(prompt, declared, steps)
 
 

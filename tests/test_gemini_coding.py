@@ -505,3 +505,29 @@ def test_native_scope(autonomous, monkeypatch, tmp_path):
     assert 'start_project' not in gc.coding_turn('你好', {'tools':TOOLS[1:]}, []).allowed
     assert gc.coding_turn('你好', dict(BODY, tool_choice='none'), []) is None
     assert gc.coding_turn('再看下当前任务进度如何', BODY, []) is None
+
+
+def test_lite_go_port_capabilities(monkeypatch):
+    import hashlib
+    monkeypatch.setenv('SHIM_GEMINI_WEB_GO_PORT', '1')
+    def block(*members):
+        return dict(type='additional_tools', role='developer', tools=[
+            dict(type='namespace', name='functions', tools=list(members))])
+    shell = block(dict(type='custom', name='exec'), TOOLS[1])
+    patch = block(TOOLS[0])
+    past = [{'role':'user', 'content':'old'}, block(), {'role':'user', 'content':PORT}]
+    body = dict(input=[shell, patch] + past, tool_choice='auto')
+    read = gc.coding_turn(PORT, body, []).local
+    assert read[:2] == ('exec', 'functions')
+    src = 'fn main() {}'
+    result = 'GW_SOURCE=' + json.dumps(src) + '\nGW_END=' + hashlib.sha256(src.encode()).hexdigest()
+    first = step(read, result)
+    assert gc.coding_turn(PORT, body, [first]).decode(GO)[:2] == ('apply_patch', 'functions')
+    assert 'bwrap' in gc.coding_turn(PORT, body, [step(read, 'bwrap: No permissions')]).local
+    body['input'] = [shell, *past, patch]
+    answer = gc.coding_turn(PORT, body, [first]).decode(GO)
+    assert '未写入' in answer and 'package main' in answer
+    body['input'] = [block(), *past, shell, patch]
+    assert 'exec_command' in gc.coding_turn(PORT, body, []).local
+    assert 'tool_choice' in gc.coding_turn(PORT, dict(BODY, tool_choice='none'), []).local
+    assert not gc.can_run(gc.tools({'tools':[dict(TOOLS[1], defer_loading=True)]}))
