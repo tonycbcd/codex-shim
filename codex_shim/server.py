@@ -693,6 +693,18 @@ class ShimServer(DeepSeekMonitor):
        self._ds_proxy_ip = None
        self._session_costs: dict[str, dict[str, Any]] = {}
 
+    def _request_platform(self, request, body):
+        # Replayed prefixes are fallback evidence only: a newer choice may have
+        # been sent as first_platform, or removed from a compacted transcript.
+        session = self._extract_session_id(request, body)
+        body, prefix = _check_and_strip_platform_prefix(
+            body, latest_only=session in self._session_platforms)
+        requested = str(body.pop('first_platform', '') or '').strip().lower()
+        header = _prime_loopback_platform(request)  # Always validate loopback identity.
+        if session in self._session_platforms and not request.headers.get('x-codex-shim-platform'):
+            header = None  # The Prime bearer is a default, not a model switch.
+        return body, requested or prefix or header or None
+
     async def _select_ready_platform(self, request, explicit_platform, body):
         # Check a new selection before committing it, and sticky follow-ups before sending.
         platform = explicit_platform or self._resolve_session_platform(request, None, body)
@@ -706,7 +718,7 @@ class ShimServer(DeepSeekMonitor):
             if platform in gemini_firefox.ROUTES and (platform != 'gemini-web' or self._gemini_firefox):
                 if not self._gemini_firefox or self._gemini_firefox.socket is None:
                     raise web.HTTPServiceUnavailable(text='Firefox Gemini 扩展未连接')
-            return platform  # Never stick a manual turn to a provider session.
+            return self._resolve_session_platform(request, explicit_platform, body)
         if _is_gemini(platform) and not re.fullmatch(r'gemini(?:-[a-z0-9][a-z0-9._-]{0,119})?', platform):
             raise web.HTTPBadRequest(text='Invalid Gemini model name')
         if _is_gemini(platform) and os.environ.get('SHIM_GEMINI_KEY_FILE'):
@@ -760,32 +772,15 @@ class ShimServer(DeepSeekMonitor):
                     self._session_platforms.pop(next(iter(self._session_platforms)))
                 self._session_platforms[session_id] = explicit_platform
             return explicit_platform
-        # Codex resends its default GPT model on follow-ups and compaction.
-        if session_id and (self._session_platforms.get(session_id) in DEEPSEEK_ROUTES
-                           or _is_gemini(self._session_platforms.get(session_id))):
+        # A client default is not a new explicit user selection.
+        if session_id in self._session_platforms:
             return self._session_platforms[session_id]
         requested_model = str((body or {}).get("model") or "").strip().lower()
         if requested_model.startswith("gpt-") and _chatgpt_platform_upstream_model(
             requested_model
         ):
-            if session_id:
-                if (
-                    session_id not in self._session_platforms
-                    and len(self._session_platforms) >= 1024
-                ):
-                    self._session_platforms.pop(next(iter(self._session_platforms)))
-                self._session_platforms[session_id] = requested_model
             return requested_model
-        if not session_id:
-            return None
-        platform = self._session_platforms.get(session_id)
-        if platform:
-            print(
-                f"[shim] Reusing session platform: [{platform}] "
-                f"session_id={session_id}",
-                flush=True,
-            )
-        return platform
+        return None
 
     @staticmethod
     def _extract_session_id(
@@ -1798,20 +1793,13 @@ class ShimServer(DeepSeekMonitor):
         body = await request.json()
         _log_incoming_request("/v1/responses", body)
         print(f"[DEBUG] responses() called, model={body.get('model')}, session_id={request.headers.get('session_id','')}", flush=True)
-        # Prefer an explicit prefix in the newest user message. The patched
-        # Codex client may instead send the same choice as first_platform.
-        body, prefix_platform = _check_and_strip_platform_prefix(body)
-        requested_platform = str(body.pop("first_platform", "") or "").strip().lower()
-        header_platform = _prime_loopback_platform(request)
-        # first_platform is an explicit per-request routing decision and must
-        # override prefixes retained in older conversation history.
-        explicit_platform = requested_platform or prefix_platform or header_platform or None
+        body, explicit_platform = self._request_platform(request, body)
         platform = await self._select_ready_platform(request, explicit_platform, body)
         if gemini_firefox.is_web(platform):
             return await self._web_turn(request, body, platform)
         if platform not in DEEPSEEK_ROUTES and not _is_gemini(platform):
             body = await self._maybe_apply_auto_router(body)
-        body = self._normalize_explicit_platform_model(body, explicit_platform)
+        body = self._normalize_explicit_platform_model(body, platform)
         if platform:
             print(f"[shim] Platform prefix detected: [{platform}]", flush=True)
             if platform in DEEPSEEK_ROUTES:
@@ -1954,10 +1942,7 @@ class ShimServer(DeepSeekMonitor):
     async def responses_compact(self, request: web.Request) -> web.StreamResponse:
         body = await request.json()
         _log_incoming_request("/v1/responses/compact", body)
-        body, prefix_platform = _check_and_strip_platform_prefix(body)
-        requested_platform = str(body.pop("first_platform", "") or "").strip().lower()
-        header_platform = _prime_loopback_platform(request)
-        explicit_platform = requested_platform or prefix_platform or header_platform or None
+        body, explicit_platform = self._request_platform(request, body)
         platform = await self._select_ready_platform(request, explicit_platform, body)
         if gemini_firefox.is_web(platform):
             raise web.HTTPBadRequest(text='Gemini Web does not support compaction')
@@ -1966,7 +1951,7 @@ class ShimServer(DeepSeekMonitor):
             response = await self._deepseek_passthrough(request, compact_body, "/v1/responses")
             return await _as_compact_response(response, platform)
         body = await self._maybe_apply_auto_router(body)
-        body = self._normalize_explicit_platform_model(body, explicit_platform)
+        body = self._normalize_explicit_platform_model(body, platform)
         if (platform == "chatgpt" or str(platform).startswith(("chatgpt-", "gpt-"))) and chatgpt_passthrough_available():
             model = _chatgpt_platform_upstream_model(platform) or CHATGPT_MODEL_SLUG
             body = dict(body)
@@ -6451,7 +6436,7 @@ def _prime_loopback_platform(request: web.Request) -> str | None:
     return header_platform
 
 
-def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+def _check_and_strip_platform_prefix(body: dict[str, Any], *, latest_only=False) -> tuple[dict[str, Any], str | None]:
     """Use the newest platform prefix found in the replayed user prompt history.
 
     Returns (modified_body, platform) where platform is one of:
@@ -6504,8 +6489,9 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
         remaining = text
         ide_title = "# Context from my IDE setup:"
         if remaining.startswith((ide_title + "\n", ide_title + "\r\n")):
-            request_marker = re.search(r"(?m)^## My request:\r?\n", remaining)
-            if request_marker:
+            markers = list(ide_request_marker.finditer(remaining))
+            if markers:
+                request_marker = markers[-1]
                 request_body = remaining[request_marker.end():]
                 leading_whitespace = re.match(r"\s*", request_body)
                 split_at = request_marker.end() + leading_whitespace.end()
@@ -6537,20 +6523,7 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
         if fenced and '```' not in fenced[2]:
             return fenced[2], fenced[1].lower()
 
-        stripped, platform = strip_all_leading_prefixes(text)
-        if platform:
-            return stripped, platform
-
-        markers = list(ide_request_marker.finditer(text))
-        if not markers:
-            return text, None
-
-        # Use the final marker so quoted/pasted older IDE context cannot win.
-        request_start = markers[-1].end()
-        stripped_request, platform = strip_all_leading_prefixes(text[request_start:])
-        if not platform:
-            return text, None
-        return text[:request_start] + stripped_request, platform
+        return strip_all_leading_prefixes(text)
 
     input_data = body.get("input")
     if not input_data:
@@ -6576,14 +6549,13 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
                 continue
             if item.get("role") != "user":
                 continue
-            if latest_user is None:
-                latest_user = i
+            if latest_only and latest_user is not None:
+                break
+            latest_user = i
             content = item.get("content")
             # Handle string content
             if isinstance(content, str):
                 stripped, platform = strip_request_prefixes(content)
-                if gemini_firefox.is_web(platform) and i != latest_user:
-                    return body, None
                 if platform:
                     new_body = dict(body)
                     new_input = list(input_data)
@@ -6602,8 +6574,6 @@ def _check_and_strip_platform_prefix(body: dict[str, Any]) -> tuple[dict[str, An
                     if not text:
                         continue
                     stripped, platform = strip_request_prefixes(str(text))
-                    if gemini_firefox.is_web(platform) and i != latest_user:
-                        return body, None
                     if platform:
                         new_body = dict(body)
                         new_input = list(input_data)

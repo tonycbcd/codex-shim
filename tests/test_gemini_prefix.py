@@ -509,9 +509,10 @@ def test_web_examples_do_not_route(text):
 
 
 @pytest.mark.parametrize('content', ['[gemini-web] old', [{'type': 'input_text', 'text': '```\n[gemini-web] old\n```'}]])
-def test_web_history_does_not_route(content):
+def test_web_history_restores_latest_route(content):
     body = {'input': [{'role': 'user', 'content': content}, {'role': 'user', 'content': 'new'}]}
-    assert srv._check_and_strip_platform_prefix(body) == (body, None)
+    assert srv._check_and_strip_platform_prefix(body)[1] == 'gemini-web'
+    assert srv._check_and_strip_platform_prefix(body, latest_only=True) == (body, None)
 
 
 @pytest.mark.parametrize('message', [
@@ -710,3 +711,47 @@ def test_guest_prompt_preserves_question_and_scopes_tasks_to_codex():
     framed = guest_prompt(question)
     assert framed.endswith(question) and framed.count(question) == 1
     assert 'Codex project' in framed and 'no session history' in framed
+
+
+async def test_web_followup_session_switch_and_replay(monkeypatch, tmp_path):
+    monkeypatch.setenv('SHIM_GEMINI_WEB_MANUAL', '1')
+    monkeypatch.setenv('SHIM_GEMINI_WEB_AUTO', '1')
+    shim = srv.ShimServer(tmp_path / 'settings', host='127.0.0.1')
+    seen = []
+
+    async def guest(prompt):
+        seen.append(prompt)
+        return 'answer'
+
+    monkeypatch.setattr(shim, '_guest_answer', guest)
+    history = [{'role': 'user', 'content': '[gpt-6.3-astra] older'},
+               {'role': 'user', 'content': '[gemini-web] previous'},
+               {'role': 'user', 'content': 'follow up'}]
+    async with TestClient(TestServer(shim.app())) as client:
+        async def post(text, session='one'):
+            r = await client.post('/v1/responses', headers={'session_id': session},
+                                  json=dict(model='gpt-6.3-astra', input=text, stream=True))
+            assert r.status == 200, await r.text()
+            await r.read()
+
+        await post('[gemini-web] first')
+        await post('second')
+        await post([history[0], history[-1]])
+        await post(history, 'two')
+        assert seen == ['first', 'second', 'follow up', 'follow up']
+        await post('[gemini-web-guest] switch')
+        await post(history)
+        assert shim._session_platforms == {'one': 'gemini-web-guest', 'two': 'gemini-web'}
+        assert seen[-2:] == ['switch', 'follow up']
+
+        async def gpt(request, body, *, upstream_model):
+            seen.append(upstream_model)
+            return srv.web.json_response({})
+
+        monkeypatch.setattr(srv, 'chatgpt_passthrough_available', lambda: True)
+        monkeypatch.setattr(shim, '_chatgpt_passthrough', gpt)
+        await post('[gpt-6.1-sol] switch back')
+        await post(history)
+        await post('still web', 'two')
+        await post('new session', 'three')
+        assert seen[-4:] == ['gpt-6.1-sol', 'gpt-6.1-sol', 'still web', 'gpt-6.3-astra']

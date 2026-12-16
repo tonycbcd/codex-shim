@@ -668,6 +668,8 @@ that prefix as an alias and routes it to the same passthrough.
 
 ### `first_platform` parameter
 
+Within a stable Codex session, unprefixed turns reuse the last explicit route (including Gemini Web), even if the client resends its default GPT model. Send a new prefix to switch. The cache is process-local (1024 sessions); on a miss the newest replayed user prefix is used. This selects a provider, not a persistent browser conversation.
+
 By default, the shim **skips ChatGPT** and routes directly to the Claude gateway
 (kiro-gateway) for faster response times and to avoid ChatGPT rate limits. If
 Claude fails, it falls back to OpenAI API.
