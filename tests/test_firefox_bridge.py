@@ -101,3 +101,44 @@ async def test_separate_pairing_port(unused_tcp_port):
                 assert (await second.get(path)).status == 404
                 assert bridge.socket is not None
     assert bridge.socket is None
+
+
+async def test_web_context(monkeypatch, tmp_path):
+    key = tmp_path / 'key'
+    key.write_text('x' * 32)
+    monkeypatch.setenv('SHIM_GEMINI_FIREFOX_KEY_FILE', str(key))
+    monkeypatch.setenv('SHIM_GEMINI_WEB_MANUAL', 'proxy')
+    monkeypatch.setenv('SHIM_GEMINI_WEB_AUTO', '1')
+    monkeypatch.setenv('SHIM_GEMINI_WEB_CONTEXT', '1')
+    settings = tmp_path / 'settings.json'
+    settings.write_text('{"customModels": []}')
+    shim = server.ShimServer(settings, host='127.0.0.1')
+    seen = []
+    async def answer(platform, prompt):
+        seen.append(prompt)
+        return 'ok'
+    shim._gemini_firefox.answer = answer
+    shim._gemini_firefox.socket = True
+    async with TestClient(TestServer(shim.app())) as client:
+        past = [{'role':r, 'content':'hidden'} for r in ('system','developer')] + [
+            {'type':'function_call_output', 'output':'hidden'},
+            {'role':'user', 'content':'/agent hidden'},
+            {'role':'user', 'content':'password=hidden'},
+            {'role':'user', 'content':'[deepseek] 使用 Rust'},
+            {'role':'assistant', 'content':[{'type':'output_text','text':'已写入 main.rs'}]}]
+        for history in [past, []]:
+            r = await client.post('/v1/responses', json={'stream':True, 'input': history + [
+                {'role':'user','content':'[gemini-web] 继续解释'}]})
+            assert 'response.completed' in await r.text()
+        assert '使用 Rust' in seen[0] and 'main.rs' in seen[0] and 'hidden' not in seen[0]
+        assert seen[0].count('继续解释') == 1 and 'no session history' not in seen[0]
+        assert 'Rust' not in seen[1] and 'no session history' in seen[1]
+
+
+def test_context_budget():
+    from codex_shim.gemini_context import excerpts
+    messages = [{'role':'user', 'content':f'turn {i}: ' + '测'*720} for i in range(10)]
+    result = excerpts(messages)
+    assert 'turn 3:' not in result and result.index('turn 4:') < result.index('turn 9:')
+    assert '测'*651 not in result
+    assert not excerpts(messages + [{'type':'reasoning'}]*80)

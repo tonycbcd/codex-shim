@@ -36,6 +36,7 @@ from .deepseek_monitor import DeepSeekMonitor
 from .deepseek_tools import CodexTools
 from . import guest_progress, guest_agent, gemini_firefox, gemini_coding
 from .gemini_guest import guest_prompt
+from .gemini_context import excerpts
 from .deepseek_transport import LocalResponses, OfficialResponses, read_key
 from .gemini import GeminiCalls, quota_message
 from yarl import URL
@@ -3603,7 +3604,7 @@ class ShimServer(DeepSeekMonitor):
                     pass
                 await proc.wait()
 
-    async def _guest_turn(self, request, platform, prompt, agent=None):
+    async def _guest_turn(self, request, platform, prompt, agent=None, context=""):
         bridge = self._gemini_firefox if platform in gemini_firefox.ROUTES else None
         slots = bridge.slots if bridge else self._guest_slots
         if slots.locked():
@@ -3617,7 +3618,7 @@ class ShimServer(DeepSeekMonitor):
                 answer = getattr(agent, 'local', None)
                 if answer is None:
                     answer = await _await_with_sse_heartbeats(
-                        bridge.answer(platform, agent.prompt if agent else guest_prompt(prompt)) if bridge else
+                        bridge.answer(platform, context + agent.prompt if agent else guest_prompt(prompt, context)) if bridge else
                         self._guest_answer(agent.prompt, agent=True) if agent else self._guest_answer(prompt),
                         response, timeout=180 if bridge else 75, interval=5)
                     if agent:
@@ -3655,13 +3656,15 @@ class ShimServer(DeepSeekMonitor):
             items, steps = guest_agent.split(items) if self._web_auto else (items, [])
         except guest_agent.InvalidTurn as exc:
             raise web.HTTPBadRequest(text=str(exc)) from None
+        prior = []
         receipt = guest_progress.receipt(items) if self._web_auto else None
         if receipt is not None:
             items = items[:-2]
         if isinstance(items, list):
             # A reconnect can append the completed manual notice to the original
             # turn. Never skip a real answer, tool call or a newer user turn.
-            for item in reversed(items):
+            for index in range(len(items) - 1, -1, -1):
+                item = items[index]
                 if self._web_auto and isinstance(item, dict):
                     if item.get('type') == 'reasoning' and not item.get('role'):
                         continue
@@ -3669,6 +3672,7 @@ class ShimServer(DeepSeekMonitor):
                         notice = self._content_to_debug_text(item.get('content'))
                         if notice.startswith('Gemini Web 正在等待人工回复。') and '/gemini-web/' in notice:
                             continue
+                prior = items[max(0, index - 80):index]
                 items = [item]
                 break
             else:
@@ -3680,6 +3684,10 @@ class ShimServer(DeepSeekMonitor):
             raise web.HTTPBadRequest(text='Gemini Web 本轮问题超过 32000 字符，请缩短后重试。')
         base = self._web_base(request)
         if self._web_auto:
+            context = ''
+            if (platform in gemini_firefox.ROUTES and self._gemini_firefox
+                    and os.getenv('SHIM_GEMINI_WEB_CONTEXT') == '1'):
+                context = excerpts(prior)
             coding = (platform == 'gemini-web' and self._gemini_firefox
                       and os.getenv('SHIM_GEMINI_WEB_CODING') == '1')
             explicit_code = prompt.startswith(('/code ', gemini_coding.CONSENT))
@@ -3691,7 +3699,9 @@ class ShimServer(DeepSeekMonitor):
                 except (ValueError, TypeError):
                     raise web.HTTPBadRequest(text='Invalid Gemini coding scope, tools or history') from None
                 if agent is not None:
-                    return await self._guest_turn(request, platform, prompt, agent)
+                    if len(context) + len(getattr(agent, 'prompt', '')) > 32000:
+                        context = ''
+                    return await self._guest_turn(request, platform, prompt, agent, context)
             if prompt.startswith('/agent ') or steps:
                 try:
                     guest_agent.check(prompt.startswith('/agent '))
@@ -3723,7 +3733,7 @@ class ShimServer(DeepSeekMonitor):
                         await state._text_delta(response, reason)
                     await state.finish(response)
                     return response
-            return await self._guest_turn(request, platform, prompt)
+            return await self._guest_turn(request, platform, prompt, context=context if len(context) + len(prompt) < 31000 else "")
         # Reserve without awaiting: a backlog on the proxy must not block loopback.
         if sum(origin == base for _, _, origin in self._web_pending.values()) >= _WEB_PENDING_PER_BASE:
             raise web.HTTPTooManyRequests(text='Gemini Web 人工问答已满，请完成待回复的问题后重试。')

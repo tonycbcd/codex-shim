@@ -6,17 +6,18 @@ import sys
 import tempfile
 
 
-def guest_prompt(question: str) -> str:
+def guest_prompt(question: str, context: str = "") -> str:
     return (
         "You are answering a single text question from a Codex programming session. "
         "Reply in the user's language. Unless explicitly named, tasks and progress refer "
         "to the user's Codex project, not Google Tasks, Gmail or other personal apps. "
-        "You have only the text below, no session history, terminal, files or connected apps. "
-        "Do not invoke extensions, suggest account settings, or claim to have checked live state. "
+        + ("You have only the provided excerpts and question, no direct file or terminal access. " if context else
+           "You have only the text below, no session history, terminal, files or connected apps. ")
+        + "Do not invoke extensions, suggest account settings, or claim to have checked live state. "
         "If asked for progress, use evidence in the question. If insufficient, say you cannot "
         "check it here and request a short redacted status excerpt or suggest using the "
         "[deepseek] API route in Codex for a tool-based check.\n\n"
-        "User question:\n" + question
+        + context + "User question:\n" + question
     )
 
 

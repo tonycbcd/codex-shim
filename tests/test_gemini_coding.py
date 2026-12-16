@@ -255,3 +255,54 @@ def test_project_runner(monkeypatch, marker, src, cmd):
     probe = gc.coding_turn(PROJECT, BODY, []).local
     steps = [step(probe, 'GW_PROJECT=' + json.dumps([marker, src]))]
     assert gc.coding_turn(PROJECT, BODY, steps).local[2]['cmd'] == cmd
+
+PORT = '你重新用golang编写个一样的程序'
+GO = 'package main\nfunc main() {}\n'
+
+
+def test_go_port(monkeypatch, tmp_path):
+    import subprocess, shlex
+    monkeypatch.setenv('SHIM_GEMINI_WEB_PROJECT', '1')
+    monkeypatch.delenv('SHIM_GEMINI_WEB_CONTEXT', raising=False)
+    assert gc.coding_turn(PORT, BODY, []) is None
+    monkeypatch.setenv('SHIM_GEMINI_WEB_CONTEXT', '1')
+    for text in ['不要'+PORT, PORT+'？', '用Go编写一个程序', '用 Go 重写并删除原程序']:
+        assert gc.coding_turn(text, BODY, []) is None
+    assert gc.coding_turn(PORT, dict(BODY, tool_choice='none'), []) is None
+    def turn(*steps):
+        return gc.coding_turn(PORT, BODY, steps)
+    probe = turn().local
+    def read():
+        return subprocess.run(shlex.split(probe[2]['cmd']), cwd=tmp_path, text=True,
+                              capture_output=True).stdout
+    src = tmp_path / 'main.rs'
+    src.write_text('fn main() {}\n')
+    output = read()
+    first = step(probe, output)
+    assert 'fn main()' in turn(first).prompt
+    assert turn(step(probe, output.split('GW_END')[0])).local
+    with pytest.raises(InvalidTurn):
+        turn(step(probe, output.replace('main', 'fake')))
+    with pytest.raises(InvalidTurn):
+        turn(first).decode(GO+'*** Delete File: main.rs')
+    edit = turn(first).decode(GO)
+    assert '*** Add File: go-port/main.go' in edit[2]['input']
+    assert '停止' in turn(first, step(edit, 'denied')).local
+    second = step(edit, 'ok')
+    build = turn(first, second).local
+    assert '编译通过' in turn(first, second, step(build, 'GW_GO_BUILT')).local
+    retry = turn(first, second, step(build, 'GW_GO_ERROR missing import'))
+    assert 'missing import' in retry.prompt
+    assert '*** Update File: go-port/main.go' in retry.decode(GO)[2]['input']
+    with pytest.raises(InvalidTurn):
+        turn(first, step(('apply_patch', None, {'input':edit[2]['input'].replace('main.go','other.go')}), 'ok'))
+    src.write_text('fn main() {} // password=abc')
+    assert '未发送' in turn(step(probe, read())).local
+    src.write_text('x' * 22001)
+    assert not read()
+    src.write_text('fn main() {}')
+    (tmp_path/'lib.rs').touch()
+    assert not read()
+    (tmp_path/'lib.rs').unlink()
+    (tmp_path/'go-port').symlink_to(tmp_path/'absent')
+    assert not read()

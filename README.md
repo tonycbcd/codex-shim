@@ -1354,3 +1354,18 @@ pytest, `cargo test --offline --locked`, `go test ./...` or `npm test` before
 and after edits. Name filters are heuristics, not protection for sensitive data.
 Do not enable on untrusted repositories or shared endpoints. Ambiguous project
 markers require `/code`. No package installation or model-selected shell commands.
+
+`SHIM_GEMINI_WEB_CONTEXT=1` opts automatic Firefox Web Q&A and coding into
+sharing up to six recent user/assistant excerpts (650 characters each, last
+80 replayed input items) with Gemini. No cross-request store: omitted history
+cannot be recovered. System/developer messages, tool events and reasoning are
+excluded. Filters are heuristic; only enable for trusted clients whose text
+and code may be shared with Gemini. Prior messages never grant tool scope.
+
+With coding and project mode also enabled, `[gemini-web] 你重新用golang编写个一样的程序`
+asks the client to find a single standalone `main.rs` (only Rust source in
+scanned tree, max 22,000 bytes), share its contents, create `go-port/main.go`
+and build an isolated copy offline using Python 3 and Go. An existing go-port
+blocks discovery. One compiler correction is allowed. The shim does not run
+the generated binary or guarantee equivalence. Use explicit `/code` scope for
+multi-file projects. Review client approvals and avoid concurrent workspace edits.

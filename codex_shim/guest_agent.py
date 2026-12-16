@@ -66,13 +66,13 @@ def tools(body):
     return result
 
 
-def invocation(declared, command=None, patch=None):
+def invocation(declared, command=None, patch=None, *, max_tokens=1200):
     if patch is not None:
         for ns in (None, 'functions'):
             if (ns, 'custom', 'apply_patch') in declared:
                 return 'apply_patch', ns, {'input': patch}
     else:
-        args = {'cmd': command, 'login': False, 'max_output_tokens': 1200}
+        args = {'cmd': command, 'login': False, 'max_output_tokens': max_tokens}
         if (None, 'function', 'exec_command') in declared:
             return 'exec_command', None, args
         if {('functions', 'custom', 'exec'), ('functions', 'function', 'exec_command')} <= declared:
