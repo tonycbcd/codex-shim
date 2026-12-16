@@ -286,6 +286,7 @@ def test_go_port(monkeypatch, tmp_path):
     with pytest.raises(InvalidTurn):
         turn(first).decode(GO+'*** Delete File: main.rs')
     edit = turn(first).decode(GO)
+    assert turn(first).decode('Go\n' + GO) == edit
     assert '*** Add File: go-port/main.go' in edit[2]['input']
     assert '停止' in turn(first, step(edit, 'denied')).local
     second = step(edit, 'ok')
@@ -306,3 +307,48 @@ def test_go_port(monkeypatch, tmp_path):
     (tmp_path/'lib.rs').unlink()
     (tmp_path/'go-port').symlink_to(tmp_path/'absent')
     assert not read()
+
+
+def test_graph_scope(monkeypatch):
+    query = '分析当前项目中 sum 的调用关系'
+    monkeypatch.setenv('SHIM_GEMINI_WEB_PROJECT','1')
+    monkeypatch.delenv('SHIM_GEMINI_WEB_CONTEXT', raising=False)
+    assert gc.coding_turn(query, BODY, []) is None
+    monkeypatch.setenv('SHIM_GEMINI_WEB_CONTEXT','1')
+    assert gc.coding_turn('查看当前项目进度', BODY, []) is None
+    assert gc.coding_turn(query, dict(BODY, tool_choice='none'), []) is None
+    probe = gc.coding_turn(query, BODY, []).local
+    def answer(output):
+        return gc.coding_turn(query, BODY, [step(probe,output)])
+    assert '未取得' in answer('GW_INDEX').local
+    assert '未命中' in answer('GW_HITS={}').local
+    assert '未发送' in answer('GW_HITS={"a.py":"password=123"}').local
+    with pytest.raises(InvalidTurn):
+        answer('GW_HITS={"../outside.py":"1 foo"}')
+    with pytest.raises(InvalidTurn):
+        gc.coding_turn(query+' changed', BODY, [step(probe, 'GW_HITS={}')])
+    reply = answer('GW_HITS={"a.py":"1 def sum"}')
+    assert '1 def sum' in reply.prompt and reply.decode('ok') == 'ok'
+
+
+def test_graph_cli(monkeypatch, tmp_path):
+    import shutil, shlex, subprocess
+    if not shutil.which('codegraph'):
+        pytest.skip('requires CodeGraph CLI')
+    for key in ['SHIM_GEMINI_WEB_PROJECT','SHIM_GEMINI_WEB_CONTEXT']:
+        monkeypatch.setenv(key,'1')
+    monkeypatch.setenv('CODEGRAPH_TELEMETRY','0')
+    (tmp_path/'main.rs').write_text('mod calc;\nfn main() { println!("{}",calc::sum(2,3)); }\n')
+    (tmp_path/'calc.rs').write_text('pub fn sum(a:i32,b:i32)->i32 { a+b }\n')
+    def run(prompt):
+        probe = gc.coding_turn(prompt, BODY, []).local
+        proc = subprocess.run(shlex.split(probe[2]['cmd']), cwd=tmp_path, capture_output=True, text=True)
+        return gc.coding_turn(prompt,BODY,[step(probe,proc.stdout+proc.stderr)])
+    assert '未取得' in run('/graph main sum').local
+    assert not (tmp_path/'.codegraph').exists()
+    subprocess.run(['codegraph','init','.'], cwd=tmp_path, check=True, capture_output=True)
+    for prompt in ['/graph main sum', PORT]:
+        reply = run(prompt)
+        assert 'fn main()' in reply.prompt and 'pub fn sum' in reply.prompt
+    (tmp_path/'extra.rs').write_text('fn unrelated() {}')
+    assert '未取得' in run(PORT).local
