@@ -1409,3 +1409,21 @@ working even when baseline tests pass. Limits per task: 16 client calls,
 2 searches, 4 single-file patches. The discovered scope includes up to 12
 editable sources and 12 read-only test files. Use `/code` for explicit
 paths, new files or another test command. Stopping does not roll back edits.
+
+For natural-language project edits without `/auto`, enable the same Firefox,
+coding, project, context and autonomous settings, then opt in on a dedicated
+trusted client route:
+
+```sh
+SHIM_GEMINI_WEB_AGENT=1
+SHIM_GEMINI_WEB_AGENT_ROOT=/absolute/physical/client/project
+```
+
+On the first decision Gemini can answer, use read-only CodeGraph, or start
+the project loop. Research cannot escalate to edits. `/chat <question>`
+bypasses all tools and history. `/auto`, `/graph`, `/code`, progress queries
+and explicit workflows remain available independently of this opt-in.
+The root check runs at discovery on the Codex client, not on the shim host.
+It is not authentication or a sandbox: keep a fixed working directory and
+client approvals, and do not share this route with untrusted clients. Tests
+execute project code and selected source and test excerpts go to Gemini Web.

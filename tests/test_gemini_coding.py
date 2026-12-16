@@ -424,13 +424,20 @@ def test_project_search_then_repair(autonomous):
 AUTO = '/auto 改进加法，保留原有接口'
 
 
-def test_auto_repair_loop(autonomous):
+@pytest.mark.parametrize('native', [False, True])
+def test_auto_repair_loop(autonomous, monkeypatch, native):
+    if native:
+        monkeypatch.setenv('SHIM_GEMINI_WEB_AGENT', '1')
+        monkeypatch.setenv('SHIM_GEMINI_WEB_AGENT_ROOT', '/work/demo')
     steps = []
     def turn():
-        return gc.coding_turn(AUTO, BODY, steps)
+        return gc.coding_turn(AUTO.removeprefix('/auto ') if native else AUTO, BODY, steps)
 
-    probe = turn().local
-    assert gc.coding_turn('允许共享并修改当前项目并运行测试，改进加法', BODY, []).local == probe
+    if native:
+        probe = turn().decode(tool('start_project'))
+    else:
+        probe = turn().local
+        assert gc.coding_turn('允许共享并修改当前项目并运行测试，改进加法', BODY, []).local == probe
     steps.append(step(probe, 'GW_PROJECT=["calc.py","test_calc.py"]'))
     verify = turn().local
     steps.append(step(verify, 'Process exited with code 0\n' + 'x' * 5000))
@@ -470,3 +477,31 @@ def test_auto_guardrails(autonomous, monkeypatch):
     with pytest.raises(InvalidTurn):
         guest_agent.split(items)
     assert len(guest_agent.split(items, limit=gc.AUTO_STEPS)[1]) == 9
+
+
+def test_native_scope(autonomous, monkeypatch, tmp_path):
+    import subprocess
+    task = '把加法改对，然后验证'
+    monkeypatch.setenv('SHIM_GEMINI_WEB_AGENT', '1')
+    for bad in ['', '/', 'relative', '/work/../other']:
+        monkeypatch.setenv('SHIM_GEMINI_WEB_AGENT_ROOT', bad)
+        assert 'start_project' not in gc.coding_turn('你好', BODY, []).allowed
+    root = tmp_path / "a ' project"
+    root.mkdir()
+    (root / 'calc.py').touch()
+    monkeypatch.setenv('SHIM_GEMINI_WEB_AGENT_ROOT', str(root))
+    turn = gc.coding_turn(task, BODY, [])
+    assert turn.decode(tool('finish', answer='你好')) == '你好'
+    cmd = ['sh', '-c', turn.decode(tool('start_project'))[2]['cmd']]
+    assert 'calc.py' in subprocess.check_output(cmd, cwd=root, text=True)
+    denied = subprocess.run(cmd, cwd=tmp_path, capture_output=True)
+    assert denied.returncode and not denied.stdout
+    with pytest.raises(InvalidTurn):
+        turn.decode(tool('start_project', cmd='npm test'))
+    with pytest.raises(InvalidTurn):
+        gc.coding_turn(task, BODY, [step(gc.coding_turn(AUTO, BODY, []).local, 'GW_PROJECT=[]')])
+    steps = [step(turn.decode(tool('explore', query='calc')), 'GW_HITS={}')]
+    assert 'start_project' not in gc.coding_turn(task, BODY, steps).allowed
+    assert 'start_project' not in gc.coding_turn('你好', {'tools':TOOLS[1:]}, []).allowed
+    assert gc.coding_turn('你好', dict(BODY, tool_choice='none'), []) is None
+    assert gc.coding_turn('再看下当前任务进度如何', BODY, []) is None

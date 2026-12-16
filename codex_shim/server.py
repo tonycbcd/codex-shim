@@ -3691,7 +3691,11 @@ class ShimServer(DeepSeekMonitor):
             coding = (platform == 'gemini-web' and self._gemini_firefox
                       and os.getenv('SHIM_GEMINI_WEB_CODING') == '1')
             auto_task = gemini_coding.auto_task(prompt)
-            if len(steps) > 8 and not (coding and auto_task):
+            if platform == 'gemini-web' and re.match(r'^/chat(?:\s|$)', prompt):
+                if steps or not prompt[5:].strip():
+                    raise web.HTTPBadRequest(text='Expected /chat followed by a question without tool history')
+                return await self._guest_turn(request, platform, prompt[5:].strip())
+            if len(steps) > 8 and not coding:
                 raise web.HTTPBadRequest(text='Guest tool budget exceeded')
             explicit_code = bool(auto_task) or prompt.startswith(('/code ', gemini_coding.CONSENT))
             if explicit_code and not coding:

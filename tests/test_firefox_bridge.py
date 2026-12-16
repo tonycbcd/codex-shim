@@ -142,3 +142,32 @@ def test_context_budget():
     assert 'turn 3:' not in result and result.index('turn 4:') < result.index('turn 9:')
     assert '测'*651 not in result
     assert not excerpts(messages + [{'type':'reasoning'}]*80)
+
+
+async def test_native_chat_and_project(monkeypatch, tmp_path):
+    import json
+    key = tmp_path / 'key'
+    key.write_text('x' * 32)
+    monkeypatch.setenv('SHIM_GEMINI_FIREFOX_KEY_FILE', str(key))
+    monkeypatch.setenv('SHIM_GEMINI_WEB_AGENT_ROOT', str(tmp_path))
+    for flag in ('AUTO', 'CONTEXT', 'PROJECT', 'AUTONOMOUS', 'CODING', 'AGENT', 'MANUAL'):
+        monkeypatch.setenv('SHIM_GEMINI_WEB_' + flag, '1')
+    settings = tmp_path / 'settings.json'
+    settings.write_text('{"customModels": []}')
+    shim = server.ShimServer(settings, host='127.0.0.1')
+    async def answer(platform, prompt):
+        if 'start_project' in prompt:
+            return '{"name":"start_project","arguments":{}}'
+        return '只回答'
+    shim._gemini_firefox.answer = answer
+    shim._gemini_firefox.socket = True
+    async with TestClient(TestServer(shim.app())) as client:
+        async def ask(task):
+            r = await client.post('/v1/responses', json={'stream':True, 'input': [
+                {'role':'user','content':'[gemini-web] ' + task}], 'tools': [
+                {'type':'custom','name':'apply_patch'}, {'type':'function','name':'exec_command'}]})
+            events = [json.loads(l[6:]) for l in (await r.text()).splitlines() if l.startswith('data: {')]
+            assert events[-1]['type'] == 'response.completed'
+            return events[-1]['response']['output'][0]
+        assert (await ask('/chat 检查当前项目的问题，修改代码并运行测试。'))['type'] == 'message'
+        assert (await ask('把加法改对，然后验证'))['name'] == 'exec_command'
