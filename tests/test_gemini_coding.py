@@ -196,3 +196,62 @@ def test_natural_two_files_and_recovery():
     assert set(turn().allowed) == {'finish'}
     steps[-1] = step(verify, 'user rejected command')
     assert '已停止' in turn().local
+
+
+PROJECT = '检查当前项目的问题，修改代码并运行测试。'
+
+
+def test_project_discovery_and_retest(monkeypatch, tmp_path):
+    import shlex
+    import subprocess
+
+    steps = []
+    def turn():
+        return gc.coding_turn(PROJECT, BODY, steps)
+
+    monkeypatch.delenv('SHIM_GEMINI_WEB_PROJECT', raising=False)
+    assert '尚未读取' in turn().local
+    monkeypatch.setenv('SHIM_GEMINI_WEB_PROJECT', '1')
+    assert gc.coding_turn('不要' + PROJECT, BODY, []) is None
+    for path in ['calc.py', 'test_calc.py', 'secret.py', '.hidden.py', 'credentials.py',
+                 'node_modules/a.js', '.git/module.py', 'config/auth.py']:
+        file = tmp_path / path
+        file.parent.mkdir(exist_ok=True)
+        file.touch()
+    (tmp_path / 'link.py').symlink_to(tmp_path / 'secret.py')
+    probe = turn().local
+    output = subprocess.check_output(shlex.split(probe[2]['cmd']), cwd=tmp_path, text=True)
+    assert output.strip() == 'GW_PROJECT=["calc.py", "test_calc.py"]'
+    steps.append(step(probe, output))
+    verify = turn().local
+    assert verify[2]['cmd'] == 'python3 -m pytest -q'
+    steps.append(step(verify, 'exit code 1'))
+    assert turn().edit == ['calc.py'] and 'patch' not in turn().allowed
+    for path in ['test_calc.py', 'calc.py']:
+        steps.append(step(turn().decode(tool('read', path=path)), 'old'))
+    for path in ['test_calc.py', 'outside.py']:
+        with pytest.raises(InvalidTurn):
+            turn().decode(tool('patch', patch=UPDATE.replace('calc.py', path)))
+    steps.append(step(turn().decode(tool('patch', patch=UPDATE)), 'ok'))
+    assert turn().local == verify
+    steps.append(step(verify, '1 passed\nexit code 0'))
+    assert set(turn().allowed) == {'finish'}
+    steps[-1] = step(verify, 'user rejected command')
+    assert '已停止' in turn().local
+    steps[:] = [step(probe, 'user rejected command')]
+    assert '未获得' in turn().local
+    steps[:] = [step(probe, 'GW_PROJECT=["go.mod", "package.json"]')]
+    assert '不明确' in turn().local
+    steps[:] = [step(verify, output)]
+    with pytest.raises(InvalidTurn):
+        turn()
+
+
+@pytest.mark.parametrize('marker,src,cmd', [('go.mod', 'main.go', 'go test ./...'),
+    ('Cargo.toml', 'src/main.rs', 'cargo test --offline --locked'),
+    ('package.json', 'src/index.ts', 'npm test')])
+def test_project_runner(monkeypatch, marker, src, cmd):
+    monkeypatch.setenv('SHIM_GEMINI_WEB_PROJECT', '1')
+    probe = gc.coding_turn(PROJECT, BODY, []).local
+    steps = [step(probe, 'GW_PROJECT=' + json.dumps([marker, src]))]
+    assert gc.coding_turn(PROJECT, BODY, steps).local[2]['cmd'] == cmd
