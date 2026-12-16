@@ -171,3 +171,30 @@ async def test_native_chat_and_project(monkeypatch, tmp_path):
             return events[-1]['response']['output'][0]
         assert (await ask('/chat 检查当前项目的问题，修改代码并运行测试。'))['type'] == 'message'
         assert (await ask('把加法改对，然后验证'))['name'] == 'exec_command'
+
+
+async def test_go_port_followup_without_global_context(monkeypatch, tmp_path):
+    import json
+    from codex_shim import gemini_coding as gc
+    key = tmp_path / 'key'
+    key.write_text('x' * 32)
+    monkeypatch.setenv('SHIM_GEMINI_FIREFOX_KEY_FILE', str(key))
+    for flag in ('AUTO', 'CODING', 'GO_PORT', 'MANUAL'):
+        monkeypatch.setenv('SHIM_GEMINI_WEB_' + flag, '1')
+    for flag in ('CONTEXT', 'PROJECT', 'AUTONOMOUS', 'AGENT'):
+        monkeypatch.delenv('SHIM_GEMINI_WEB_' + flag, raising=False)
+    shim = server.ShimServer(tmp_path / 'settings', host='127.0.0.1')
+    shim._gemini_firefox.socket = True
+    prompt = '你重新用golang编写个一样的程序'
+    assert '未提供' in gc.coding_turn(prompt, {}, []).local
+    assert gc.coding_turn('分析当前项目', {}, []) is None
+    history = [dict(type='additional_tools', role='developer', tools=[
+        dict(type='function', name='exec_command'), dict(type='custom', name='apply_patch')]),
+        dict(role='user', content='[gemini-web] 用 Rust 写一个程序'),
+        dict(role='assistant', content='已经完成'), dict(role='user', content=prompt)]
+    async with TestClient(TestServer(shim.app())) as client:
+        r = await client.post('/v1/responses', json=dict(input=history, stream=True, tools=[]))
+        events = [json.loads(l[6:]) for l in (await r.text()).splitlines() if l.startswith('data: {')]
+        assert events[-1]['type'] == 'response.completed'
+        call = events[-1]['response']['output'][0]
+        assert call['name'] == 'exec_command' and json.loads(call['arguments'])['cmd'] == gc._PORT_READ

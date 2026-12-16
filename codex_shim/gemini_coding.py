@@ -439,9 +439,11 @@ def coding_turn(prompt, body, steps):
             return Notice('自主编码未启用，请检查项目、上下文、自主检索开关和客户端工具权限。')
         check(len(task) <= 3500 and len(steps) <= AUTO_STEPS)
         return project_turn(task, body, steps, agent=True)
-    if (indexed and len(prompt) <= 200 and _PORT.fullmatch(prompt.strip())
+    if ((indexed or os.getenv('SHIM_GEMINI_WEB_GO_PORT') == '1')
+            and len(prompt) <= 200 and _PORT.fullmatch(prompt.strip())
             and re.search('重新|重写|复刻|一样|相同|等价|同样|之前|原来', prompt)):
-        check(len(steps) <= 8)
+        if body.get('tool_choice') not in (None, 'auto') or not can_edit(tools(body)):
+            return Notice('无法重写：当前 Codex 客户端未提供可用的 exec_command 和 apply_patch。请在项目目录启用工具后重试。')
         return GoPort(prompt, body, steps)
     if (indexed and autonomous() and not prompt.startswith(('/', CONSENT)) and len(prompt) <= 3500
             and not guest_progress.requested(prompt) and not requested(prompt, body)

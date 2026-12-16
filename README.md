@@ -1362,7 +1362,10 @@ cannot be recovered. System/developer messages, tool events and reasoning are
 excluded. Filters are heuristic; only enable for trusted clients whose text
 and code may be shared with Gemini. Prior messages never grant tool scope.
 
-With coding and project mode also enabled, `[gemini-web] 你重新用golang编写个一样的程序`
+With coding enabled, set `SHIM_GEMINI_WEB_GO_PORT=1` for just the Rust-to-Go
+workflow (also available with both project and context enabled). This permits
+sharing Rust sources without forwarding chat history. Only use on trusted clients.
+The request `[gemini-web] 你重新用golang编写个一样的程序`
 asks the client to find a unique `main.rs`. For multiple Rust sources the
 client uses `codegraph explore` with entry-point symbols and requires hits for
 all scanned Rust files (up to six, 22,000 bytes total). It shares the sources
@@ -1372,7 +1375,7 @@ blocks discovery. One compiler correction is allowed. The shim does not run
 the generated binary or guarantee equivalence. Use explicit `/code` scope for
 larger projects or incomplete hits. Review client approvals and avoid concurrent workspace edits.
 
-With the same switches, `[gemini-web] 分析当前项目中 sum 的调用关系` or
+With coding, project and context enabled, `[gemini-web] 分析当前项目中 sum 的调用关系` or
 `[gemini-web] /graph main sum` runs a read-only CodeGraph CLI lookup on the
 Codex client, not the shim server. Start from the project root with Python 3,
 `codegraph` on PATH and an existing `.codegraph/codegraph.db`. The shim does
