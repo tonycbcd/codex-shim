@@ -1379,3 +1379,13 @@ Codex client, not the shim server. Start from the project root with Python 3,
 not create an index or search ancestor directories. At most six matching
 source excerpts (3,200 characters each) are shared with line numbers. Missing
 indexes, unsupported CLI output or empty hits do not trigger a paid fallback.
+
+For trusted projects only, additionally set `SHIM_GEMINI_WEB_AUTONOMOUS=1`
+(default off; requires the coding, project and context switches above).
+With a client execution tool, Gemini Web can answer a short natural-language
+question directly or request up to two distinct CodeGraph searches per turn.
+This allows sending matching source to the website without a `/graph` command.
+Client approvals still apply. `/graph` remains a single targeted lookup.
+In the authorized project repair flow, failed tests also allow searches when
+there is room for a read, patch and retest. Hits never authorize edits or
+replace reading the approved file. Explicit `/code` scopes stay isolated.

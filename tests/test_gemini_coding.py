@@ -352,3 +352,70 @@ def test_graph_cli(monkeypatch, tmp_path):
         assert 'fn main()' in reply.prompt and 'pub fn sum' in reply.prompt
     (tmp_path/'extra.rs').write_text('fn unrelated() {}')
     assert '未取得' in run(PORT).local
+
+
+@pytest.fixture
+def autonomous(monkeypatch):
+    for switch in ('CONTEXT', 'PROJECT', 'AUTONOMOUS'):
+        monkeypatch.setenv('SHIM_GEMINI_WEB_' + switch, '1')
+
+
+@pytest.mark.parametrize('body', [BODY, {'tools': [{'type': 'namespace', 'name': 'functions', 'tools': [
+    {'type': 'custom', 'name': 'exec'}, {'type': 'function', 'name': 'exec_command'}]}]}])
+def test_autonomous_search(autonomous, body):
+    steps = []
+    def turn():
+        return gc.coding_turn('main 为什么会走到加法？', body, steps)
+
+    assert turn().decode(tool('finish', answer='直接回答')) == '直接回答'
+    for query in ['password=123', 'a' * 401, 'a\nb']:
+        with pytest.raises(InvalidTurn):
+            turn().decode(tool('explore', query=query))
+    probe = turn().decode(tool('explore', query='main'))
+    call, _ = step(probe, '')
+    key = 'input' if 'input' in call else 'arguments'
+    call[key] = call[key].replace('python3', 'python4')
+    with pytest.raises(InvalidTurn):
+        gc.coding_turn('main?', body, [(call, 'GW_HITS={}')])
+    steps.append(step(probe, 'GW_HITS={}'))
+    with pytest.raises(InvalidTurn):
+        turn().decode(tool('explore', query='MAIN'))
+    second = turn().decode(tool('explore', query='calc sum'))
+    steps.append(step(second, 'GW_HITS={"src/calc.rs":"1 sum"}'))
+    assert '1 sum' in turn().prompt and set(turn().allowed) == {'finish'}
+    with pytest.raises(InvalidTurn):
+        turn().decode(tool('explore', query='more'))
+    with pytest.raises(InvalidTurn):
+        turn().decode(tool('patch', patch=UPDATE))
+    steps.append(step(second, 'GW_HITS={}'))
+    with pytest.raises(InvalidTurn):
+        turn()
+
+
+def test_search_boundaries(autonomous):
+    assert gc.coding_turn('你好', {}, []) is None
+    assert gc.coding_turn('/agent hello', BODY, []) is None
+    assert gc.coding_turn('你好', dict(BODY, tool_choice='none'), []) is None
+    assert 'explore' not in gc.coding_turn(CODE, BODY, []).allowed
+    assert gc.coding_turn('/graph main', BODY, []).local[0] == 'exec_command'
+    probe = gc.coding_turn('main?', BODY, []).decode(tool('explore', query='main'))
+    for output in ['GW_INDEX', 'GW_HITS={"a.py":"password=123"}']:
+        assert gc.coding_turn('main?', BODY, [step(probe, output)]).local
+
+
+def test_project_search_then_repair(autonomous):
+    steps = []
+    def turn():
+        return gc.coding_turn(PROJECT, BODY, steps)
+
+    steps.append(step(turn().local, 'GW_PROJECT=["calc.py","test_calc.py"]'))
+    verify = turn().local
+    steps.append(step(verify, 'exit code 1'))
+    for query in ['add', 'sum']:
+        steps.append(step(turn().decode(tool('explore', query=query)), 'GW_HITS={"calc.py":"1 old"}'))
+    assert '1 old' in turn().prompt and set(turn().allowed) == {'finish', 'read'}
+    steps.append(step(turn().decode(tool('read', path='calc.py')), 'old'))
+    steps.append(step(turn().decode(tool('patch', patch=UPDATE)), 'Done'))
+    assert turn().local == verify
+    steps.append(step(verify, 'exit code 0'))
+    assert set(turn().allowed) == {'finish'}
