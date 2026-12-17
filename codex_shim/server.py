@@ -750,6 +750,11 @@ class ShimServer(DeepSeekMonitor):
             elif not await self._ds_transport.ready():
                 raise web.HTTPServiceUnavailable(text="DeepSeek local Responses adapter not ready")
         if explicit_platform:
+            if explicit_platform.startswith("workbuddy-"):
+                if self.settings.by_slug_or_model(explicit_platform) is None:
+                    raise web.HTTPNotFound(
+                        text=f"Unknown model slug/model: {explicit_platform}"
+                    )
             return self._resolve_session_platform(request, explicit_platform, body)
         return platform
 
@@ -862,6 +867,8 @@ class ShimServer(DeepSeekMonitor):
         if platform in BEDROCK_OPUS_PLATFORMS:
             model_id, _ = BEDROCK_OPUS_PLATFORMS[platform]
             normalized["model"] = model_id
+        elif platform.startswith("workbuddy-"):
+            normalized["model"] = platform
         return normalized
 
     @staticmethod
@@ -1874,6 +1881,8 @@ class ShimServer(DeepSeekMonitor):
             elif _is_gemini(platform):
                 return await self._gemini_passthrough(request, body, platform)
             elif platform in {"claud", "claude", "kiro", *CLAUDE_PREFIX_MODELS}:
+                pass
+            elif platform.startswith("workbuddy-"):
                 pass
             else:
                 print(
@@ -6525,12 +6534,13 @@ def _check_and_strip_platform_prefix(body: dict[str, Any], *, latest_only=False)
     - "claude-4.5" for [claude-4.5]
     - "kimi-k2.7" for [kimi-k2.7] or [kimi-2.7]
     - "kimi-k3" for [kimi-k3] or [kimi-3]
+    - "workbuddy-<slug>" for [workbuddy-<slug>] (must match a configured model slug)
     - "gemini" for [gemini]
     - None if no prefix found
     """
     import re
     prefix_pattern = re.compile(
-        r'\A[ \t]*\[(gpt-[a-z0-9][a-z0-9._-]*|deepseek-flash|deepseek-v4\.1-flash|deepseek-pro|deepseek|chatgpt-web|chatgpt-6|chatgpt-5\.6|chatgpt-5\.5|chatgpt-5\.4|chatgpt|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi|grok-4\.6|grok-build|grok|gemini)\][ \t]*',
+        r'\A[ \t]*\[(gpt-[a-z0-9][a-z0-9._-]*|workbuddy-[a-z0-9][a-z0-9._-]*|deepseek-flash|deepseek-v4\.1-flash|deepseek-pro|deepseek|chatgpt-web|chatgpt-6|chatgpt-5\.6|chatgpt-5\.5|chatgpt-5\.4|chatgpt|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi|grok-4\.6|grok-build|grok|gemini)\][ \t]*',
         re.IGNORECASE,
     )
     # Codex's editor integration wraps the real prompt in an IDE context

@@ -11,27 +11,41 @@ class CodexTools:
         items = body.get('input')
         tools = list(body.get('tools') or [])
         history = []
+        updates = []
         if isinstance(items, list):
             for item in items:
                 if isinstance(item, dict) and item.get('type') == 'additional_tools':
                     if item.get('role') == 'developer':
-                        tools.extend(item['tools'])
+                        updates.append(item['tools'])
                 else:
                     history.append(item)
-        flat = []
-        for tool in tools:
-            if tool.get('type') == 'namespace' and tool.get('name') == 'functions':
-                flat.extend((member, 'functions') for member in tool['tools'])
-            else:
-                flat.append((tool, None))
-        normalized = []
-        seen = set()
-        for tool, ns in flat:
-            name = tool.get('name')
-            if name and tool.get('type') in ('custom', 'function'):
-                if name in seen:
+        merged = []
+        positions = {}
+        base_names = set()
+        for tool, ns in self._flatten(tools):
+            name = self._callable_name(tool)
+            if name:
+                if name in base_names:
                     raise ValueError('Duplicate function name')
-                seen.add(name)
+                base_names.add(name)
+                positions[name] = len(merged)
+            merged.append((tool, ns))
+        for tools in updates:
+            seen = set()
+            for tool, ns in self._flatten(tools):
+                name = self._callable_name(tool)
+                if name:
+                    if name in seen or name in base_names:
+                        raise ValueError('Duplicate function name')
+                    seen.add(name)
+                    if name in positions:
+                        merged[positions[name]] = (tool, ns)
+                        continue
+                    positions[name] = len(merged)
+                merged.append((tool, ns))
+        normalized = []
+        for tool, ns in merged:
+            name = tool.get('name')
             if tool.get('type') == 'custom' and name in ('exec', 'wait'):
                 self.custom[name] = ns
                 tool = {'type': 'function', 'name': name,
@@ -48,6 +62,21 @@ class CodexTools:
         if isinstance(choice, dict) and choice.get('type') == 'custom' and choice.get('name') in self.custom:
             result['tool_choice'] = {'type': 'function', 'name': choice['name']}
         return result
+
+    @staticmethod
+    def _callable_name(tool):
+        name = tool.get('name')
+        return name if name and tool.get('type') in ('custom', 'function') else None
+
+    @staticmethod
+    def _flatten(tools):
+        flat = []
+        for tool in tools:
+            if tool.get('type') == 'namespace' and tool.get('name') == 'functions':
+                flat.extend((member, 'functions') for member in tool['tools'])
+            else:
+                flat.append((tool, None))
+        return flat
 
     def _history(self, items):
         calls = set()

@@ -54,3 +54,38 @@ def test_never_execute_text_or_undeclared_calls():
         bridge.response(response)
     with pytest.raises(ValueError):
         CodexTools().prepare({'tools': [{'type': 'function', 'name': 'exec'}], 'input': [lite()]})
+
+
+def test_lite_additional_tools_update_keeps_first_position_and_latest_definition():
+    bridge = CodexTools()
+    update = {'type': 'additional_tools', 'role': 'developer', 'tools': [
+        {'type': 'namespace', 'name': 'functions', 'tools': [
+            {'name': 'exec', 'type': 'custom', 'description': 'updated exec'}]}]}
+    body = bridge.prepare({'input': [lite(), update, {'role': 'user', 'content': 'hello'}]})
+    assert [tool['name'] for tool in body['tools']] == ['exec', 'wait', 'apply_patch']
+    assert body['tools'][0]['description'] == (
+        'updated exec\nPass the raw tool input as the input string. '
+        'Use native function calls, never DSML text.')
+    assert body['tools'][1:] == lite()['tools'][0]['tools'][1:]
+    assert body['input'] == [{'role': 'user', 'content': 'hello'}]
+    assert bridge.custom == {'exec': 'functions'}
+
+
+def test_lite_duplicate_callable_within_additional_tools_item_still_fails():
+    item = {'type': 'additional_tools', 'role': 'developer', 'tools': [
+        {'type': 'function', 'name': 'exec'},
+        {'type': 'namespace', 'name': 'functions', 'tools': [
+            {'type': 'custom', 'name': 'exec'}]}]}
+    with pytest.raises(ValueError, match='Duplicate function name'):
+        CodexTools().prepare({'input': [item]})
+
+
+def test_lite_overwritten_custom_declaration_does_not_pollute_mapping():
+    bridge = CodexTools()
+    update = {'type': 'additional_tools', 'role': 'developer', 'tools': [
+        {'type': 'namespace', 'name': 'functions', 'tools': [
+            {'type': 'function', 'name': 'exec', 'parameters': {'type': 'object'}}]}]}
+    body = bridge.prepare({'input': [lite(), update]})
+    assert body['tools'][0] == {
+        'type': 'function', 'name': 'exec', 'parameters': {'type': 'object'}}
+    assert bridge.custom == {}
