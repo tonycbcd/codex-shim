@@ -1823,6 +1823,7 @@ class ShimServer(DeepSeekMonitor):
         if platform not in DEEPSEEK_ROUTES and not _is_gemini(platform):
             body = await self._maybe_apply_auto_router(body)
         body = self._normalize_explicit_platform_model(body, platform)
+        body = _compact_responses_tool_outputs(body)
         if platform:
             print(f"[shim] Platform prefix detected: [{platform}]", flush=True)
             if platform in DEEPSEEK_ROUTES:
@@ -2339,11 +2340,11 @@ class ShimServer(DeepSeekMonitor):
             )
         )
         forwarded["model"] = original_client_model
-        # Force reasoning effort to medium for ChatGPT passthrough
-        if isinstance(forwarded.get("reasoning"), dict):
-            forwarded["reasoning"]["effort"] = "medium"
-        else:
+        reasoning = forwarded.get("reasoning")
+        if not isinstance(reasoning, dict):
             forwarded["reasoning"] = {"effort": "medium"}
+        elif not reasoning.get("effort"):
+            reasoning["effort"] = "medium"
         # ChatGPT /codex/responses requires input to be a list
         if isinstance(forwarded.get("input"), str):
             forwarded["input"] = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": forwarded["input"]}]}]
@@ -2573,6 +2574,12 @@ class ShimServer(DeepSeekMonitor):
 
         if not forwarded.get("stream"):
             payload = await upstream.json(content_type=None)
+            _log_chatgpt_usage(
+                "/v1/responses",
+                try_model,
+                False,
+                payload.get("usage") if isinstance(payload, dict) else None,
+            )
             _rewrite_response_model(payload, response_model_override)
             if isinstance(payload, dict):
                 payload = self._attach_cost_to_responses_payload(
@@ -2727,14 +2734,23 @@ class ShimServer(DeepSeekMonitor):
                 _source_tag,
             )
             saw_done = False
+            usage_logged = False
 
             async def _forward_chatgpt_payload(payload: dict[str, Any]) -> None:
-                nonlocal _source_injected
+                nonlocal _source_injected, usage_logged
                 if payload.get("type") == "response.output_text.delta" and isinstance(payload.get("delta"), str):
                     payload = dict(payload)
                     payload["delta"] = _strip_leading_source_tags(payload["delta"])
                 if payload.get("type") == "response.completed":
                     response_obj = payload.get("response")
+                    if not usage_logged:
+                        usage_logged = True
+                        _log_chatgpt_usage(
+                            "/v1/responses",
+                            try_model,
+                            True,
+                            response_obj.get("usage") if isinstance(response_obj, dict) else None,
+                        )
                     if isinstance(response_obj, dict):
                         patched_response = dict(response_obj)
                         normalized_usage = normalize_responses_usage(response_obj.get("usage"))
@@ -2758,13 +2774,18 @@ class ShimServer(DeepSeekMonitor):
                 await _write_sse(response, payload)
 
             async def _finish_chatgpt_stream_if_needed() -> None:
-                nonlocal saw_done
+                nonlocal saw_done, usage_logged
                 if not terminal_guard.saw_completed:
                     print(
                         f"[shim] ChatGPT stream ended without response.completed; "
                         f"synthesizing terminal event model={try_model}",
                         flush=True,
                     )
+                    if not usage_logged:
+                        usage_logged = True
+                        _log_chatgpt_usage(
+                            "/v1/responses", try_model, True, terminal_guard.usage
+                        )
                     await _write_sse(response, terminal_guard.synthetic_completed())
                 if not saw_done:
                     await _safe_write(response, b"data: [DONE]\n\n")
@@ -5489,6 +5510,12 @@ class ShimServer(DeepSeekMonitor):
             raise web.HTTPBadGateway(text="All ChatGPT models failed (compact)")
 
         payload = await upstream.json(content_type=None)
+        _log_chatgpt_usage(
+            "/v1/responses/compact",
+            try_model,
+            False,
+            payload.get("usage") if isinstance(payload, dict) else None,
+        )
         _rewrite_response_model(payload, original_model or None)
         if isinstance(payload, dict):
             payload = self._attach_cost_to_responses_payload(
@@ -7604,6 +7631,69 @@ def _clip_text_middle(text: str, limit: int) -> str:
     return f"{text[:head]}{marker}{text[-(remaining - head):]}"
 
 
+# shortcut: character counts approximate tokens; use model tokenizers for exact budgets.
+def _compact_responses_tool_outputs(body: dict[str, Any]) -> dict[str, Any]:
+    """Bound old Responses tool output while preserving every call/result item."""
+    input_items = body.get("input")
+    if not isinstance(input_items, list):
+        return body
+
+    output_fields = []
+    for item in input_items:
+        if not isinstance(item, dict) or item.get("type") not in {
+            "function_call_output",
+            "custom_tool_call_output",
+        }:
+            continue
+        if isinstance(item.get("output"), str):
+            field = "output"
+        elif isinstance(item.get("text"), str):
+            field = "text"
+        else:
+            continue
+        output_fields.append((item, field, item[field]))
+
+    if not output_fields:
+        return body
+
+    before_chars = sum(len(text) for _item, _field, text in output_fields)
+    changed = 0
+    recent_outputs = output_fields[-5:]
+    old_outputs = output_fields[:-5]
+    compacted_prefix = "[codex-shim compacted tool output; original_chars="
+
+    for item, field, text in recent_outputs:
+        if len(text) > 8_000:
+            item[field] = _clip_text_middle(text, 8_000)
+            changed += 1
+
+    # Keep the most recent older results first; placeholders preserve the
+    # Responses call_id pairing without replaying unbounded command output.
+    old_budget = 12_000
+    for item, field, text in reversed(old_outputs):
+        if len(text) <= 1_200 and len(text) <= old_budget:
+            old_budget -= len(text)
+            continue
+
+        keep_limit = min(1_200, old_budget)
+        if keep_limit >= 32:
+            item[field] = _clip_text_middle(text, keep_limit)
+        else:
+            marker = f"{compacted_prefix}{len(text)}]"
+            item[field] = marker if len(marker) <= old_budget else ""
+        old_budget -= len(item[field])
+        changed += 1
+
+    if changed:
+        after_chars = sum(len(item[field]) for item, field, _text in output_fields)
+        print(
+            "[shim] Responses tool-output context compacted "
+            f"outputs={changed}/{len(output_fields)} chars={before_chars}->{after_chars}",
+            flush=True,
+        )
+    return body
+
+
 def _optimize_input_context(body: dict[str, Any]) -> dict[str, Any]:
     """Optimize input context to reduce token count without losing conversation structure.  # noqa
     Strategies:
@@ -7617,16 +7707,49 @@ def _optimize_input_context(body: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(input_items, list):
         return body
 
-    item_count = len(input_items)
-
-    # Apply env-based reasoning effort override if set (no auto-degradation)
     effort_env = os.environ.get("CODEX_SHIM_REASONING_EFFORT", "").strip()
-    if effort_env and effort_env in ("low", "medium", "high"):
+    if effort_env in {"low", "medium", "high"}:
         reasoning = body.get("reasoning")
-        if isinstance(reasoning, dict):
-            reasoning["effort"] = effort_env
-        else:
+        if not isinstance(reasoning, dict):
             body["reasoning"] = {"effort": effort_env}
+        elif not reasoning.get("effort"):
+            reasoning["effort"] = effort_env
+
+    def text_message_key(item: Any) -> tuple[Any, ...] | None:
+        if not isinstance(item, dict):
+            return None
+        role = item.get("role")
+        if role not in {"system", "developer", "user"}:
+            return None
+        if item.get("type", "message") != "message":
+            return None
+        content = item.get("content")
+        if isinstance(content, str) and content:
+            return role, ("text", content)
+        if isinstance(content, list) and content and all(
+            isinstance(part, dict)
+            and part.get("type") == "input_text"
+            and isinstance(part.get("text"), str)
+            and set(part).issubset({"type", "text"})
+            for part in content
+        ):
+            texts = tuple(part["text"] for part in content)
+            if any(texts):
+                return role, ("blocks", texts)
+        return None
+
+    seen_messages = set()
+    unique_reversed = []
+    for item in reversed(input_items):
+        message_key = text_message_key(item)
+        if message_key is not None:
+            if message_key in seen_messages:
+                continue
+            seen_messages.add(message_key)
+        unique_reversed.append(item)
+    input_items[:] = reversed(unique_reversed)
+
+    item_count = len(input_items)
 
     # ChatGPT Responses API requires ALL reasoning items to have content=[],
     # regardless of age. Strip old ones' summaries too to save tokens.
@@ -9452,6 +9575,54 @@ def _log_incoming_request(endpoint: str, body: dict[str, Any]) -> None:
         )
     except Exception as exc:
         print(f"[req] failed to log: {exc}", flush=True)
+
+
+def _log_chatgpt_usage(endpoint: str, model: str, stream: bool, usage: Any) -> None:
+    """Log only allowlisted ChatGPT token counts, never raw usage objects."""
+    def token_count(value: Any) -> int | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int) and value >= 0:
+            return value
+        if isinstance(value, float) and value.is_integer() and value >= 0:
+            return int(value)
+        return None
+
+    usage_dict = usage if isinstance(usage, dict) else {}
+    detail_fields = {
+        "input_tokens_details": ("cached_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"),
+        "prompt_tokens_details": ("cached_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"),
+        "output_tokens_details": ("reasoning_tokens",),
+        "completion_tokens_details": ("reasoning_tokens",),
+    }
+    has_counts = any(
+        token_count(usage_dict.get(key)) is not None
+        for key in (
+            "input_tokens", "prompt_tokens", "output_tokens", "completion_tokens",
+            "total_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
+        )
+    ) or any(
+        isinstance(usage_dict.get(detail), dict)
+        and any(token_count(usage_dict[detail].get(key)) is not None for key in keys)
+        for detail, keys in detail_fields.items()
+    )
+    normalized = normalize_responses_usage(usage_dict) if has_counts else None
+    input_details = normalized.get("input_tokens_details", {}) if normalized else {}
+    output_details = normalized.get("output_tokens_details", {}) if normalized else {}
+    record = {
+        "timestamp": int(time.time()),
+        "model": str(model),
+        "endpoint": endpoint if endpoint in {"/v1/responses", "/v1/responses/compact"} else "/v1/responses",
+        "stream": bool(stream),
+        "usage_available": normalized is not None,
+        "input_tokens": token_count(normalized.get("input_tokens")) if normalized else None,
+        "output_tokens": token_count(normalized.get("output_tokens")) if normalized else None,
+        "total_tokens": token_count(normalized.get("total_tokens")) if normalized else None,
+        "cached_tokens": token_count(input_details.get("cached_tokens")) if normalized else None,
+        "cache_creation_input_tokens": token_count(input_details.get("cache_creation_input_tokens")) if normalized else None,
+        "reasoning_tokens": token_count(output_details.get("reasoning_tokens")) if normalized else None,
+    }
+    print(json.dumps(record, separators=(",", ":")), flush=True)
 
 
 async def _sse_lines(upstream) -> Any:

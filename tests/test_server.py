@@ -24,6 +24,7 @@ from codex_shim.server import (
     _claude_current_turn_failed_patch_count,
     _claude_current_turn_tool_call_count,
     _claude_current_turn_repeated_tool_call,
+    _compact_responses_tool_outputs,
     _configured_claude_gateway_model,
     _custom_tool_input,
     _current_managed_model,
@@ -35,6 +36,7 @@ from codex_shim.server import (
     _repair_claude_tool_rounds,
     _is_deepseek_internal_result_text,
     _kimi_current_turn_tool_call_count,
+    _log_chatgpt_usage,
     _normalize_apply_patch_input,
     _picker_html,
     _prime_loopback_platform,
@@ -93,6 +95,163 @@ def test_sanitize_chatgpt_passthrough_body_drops_shim_reasoning():
     assert [item["id"] for item in sanitized["input"] if item.get("type") == "reasoning"] == ["rs_openai"]
     assert sanitized["input"][1]["encrypted_content"] == "openai-verifiable-content"
     assert len(body["input"]) == 3
+
+
+def test_responses_tool_output_compaction_is_bounded_and_preserves_pairs(capsys):
+    items = []
+    original_calls = []
+    for index in range(20):
+        call = {
+            "type": "function_call",
+            "id": f"fc_{index}",
+            "call_id": f"call_{index}",
+            "name": "exec_command",
+            "arguments": json.dumps({"cmd": f"command-{index}"}),
+        }
+        original_calls.append(call.copy())
+        items.extend(
+            [
+                call,
+                {
+                    "type": "function_call_output",
+                    "call_id": f"call_{index}",
+                    "output": f"HEAD-{index}-" + ("x" * (9_000 if index >= 15 else 2_000)) + f"-TAIL-{index}",
+                },
+            ]
+        )
+    structured_output = {
+        "type": "function_call_output",
+        "call_id": "call_structured",
+        "output": [{"type": "output_text", "text": "leave structured output alone"}],
+    }
+    items.append(structured_output)
+    body = {"model": "test-model", "input": items}
+
+    compacted = _compact_responses_tool_outputs(body)
+
+    assert compacted is body
+    calls = [item for item in items if item.get("type") == "function_call"]
+    outputs = [item for item in items if item.get("type") == "function_call_output"]
+    assert calls == original_calls
+    assert [item["call_id"] for item in outputs] == [
+        *(f"call_{index}" for index in range(20)),
+        "call_structured",
+    ]
+    assert outputs[-1] == structured_output
+    assert all(len(item["output"]) <= 8_000 for item in outputs[15:20])
+
+    old_outputs = outputs[:15]
+    omitted_prefix = "[codex-shim compacted tool output; original_chars="
+    retained_old_chars = sum(
+        len(item["output"])
+        for item in old_outputs
+        if isinstance(item["output"], str)
+    )
+    assert retained_old_chars <= 12_000
+    assert any("context truncated" in item["output"] for item in old_outputs)
+    assert "HEAD-19-" in outputs[19]["output"] and "-TAIL-19" in outputs[19]["output"]
+
+    first_pass = json.loads(json.dumps(body))
+    _compact_responses_tool_outputs(body)
+    assert body == first_pass
+
+    marker_history = {
+        "input": [
+            {
+                "type": "function_call_output",
+                "call_id": f"old_{index}",
+                "output": f"{omitted_prefix}9000]",
+            }
+            for index in range(250)
+        ]
+    }
+    _compact_responses_tool_outputs(marker_history)
+    old_marker_outputs = marker_history["input"][:-5]
+    recent_marker_outputs = marker_history["input"][-5:]
+    assert sum(len(item["output"]) for item in old_marker_outputs) <= 12_000
+    assert all(len(item["output"]) <= 8_000 for item in recent_marker_outputs)
+
+    logged = capsys.readouterr().out
+    assert "tool-output context compacted" in logged
+    assert "HEAD-19-" not in logged
+
+
+async def test_responses_compacts_tool_outputs_before_openai_provider(tmp_path):
+    captured = {}
+
+    async def chat(request):
+        captured["body"] = await request.json()
+        return web.json_response(
+            {"id": "chatcmpl_fake", "choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+        )
+
+    upstream = web.Application()
+    upstream.router.add_post("/v1/chat/completions", chat)
+    upstream_client = TestClient(TestServer(upstream))
+    await upstream_client.start_server()
+
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "customModels": [
+                    {
+                        "model": "test-openai",
+                        "displayName": "Test OpenAI",
+                        "provider": "openai",
+                        "baseUrl": str(upstream_client.make_url("/v1")),
+                        "apiKey": "test-key",
+                    }
+                ]
+            }
+        )
+    )
+    shim_client = TestClient(TestServer(ShimServer(settings).app()))
+    await shim_client.start_server()
+
+    input_items = []
+    for index in range(20):
+        input_items.extend(
+            [
+                {
+                    "type": "function_call",
+                    "call_id": f"call_{index}",
+                    "name": "exec_command",
+                    "arguments": json.dumps({"cmd": f"command-{index}"}),
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": f"call_{index}",
+                    "output": f"HEAD-{index}-" + ("y" * (9_000 if index >= 15 else 2_000)) + f"-TAIL-{index}",
+                },
+            ]
+        )
+    input_items.append({"type": "message", "role": "user", "content": "latest task stays intact"})
+
+    response = await shim_client.post(
+        "/v1/responses",
+        json={"model": "test-openai", "stream": False, "input": input_items},
+    )
+
+    assert response.status == 200
+    messages = captured["body"]["messages"]
+    tool_messages = [message for message in messages if message.get("role") == "tool"]
+    assistant_calls = [
+        call
+        for message in messages
+        for call in message.get("tool_calls", [])
+    ]
+    assert len(tool_messages) == 20
+    assert len(assistant_calls) == 20
+    assert [message["tool_call_id"] for message in tool_messages] == [f"call_{i}" for i in range(20)]
+    assert assistant_calls[-1]["function"]["arguments"] == json.dumps({"cmd": "command-19"})
+    assert len(tool_messages[-1]["content"]) <= 8_000
+    assert tool_messages[-1]["content"].startswith("HEAD-19-")
+    assert tool_messages[-1]["content"].endswith("-TAIL-19")
+    assert any(message.get("content") == "latest task stays intact" for message in messages)
+
+    await shim_client.close()
+    await upstream_client.close()
 
 
 def test_sanitize_chatgpt_passthrough_body_repairs_item_id_prefixes():
@@ -290,6 +449,147 @@ def test_sanitize_chatgpt_passthrough_body_keeps_old_reasoning_content_empty():
     assert sanitized["input"][-1]["summary"] == [
         {"type": "summary_text", "text": "thought 7"}
     ]
+
+
+def test_chatgpt_sanitizer_deduplicates_only_latest_text_messages(monkeypatch):
+    monkeypatch.delenv("CODEX_SHIM_REASONING_EFFORT", raising=False)
+    repeated = [
+        {"type": "message", "role": role, "content": f"repeat {role}", "marker": "old"}
+        for role in ("system", "developer", "user")
+    ]
+    latest = [dict(item, marker="latest") for item in repeated]
+    body = {
+        "input": [
+            *repeated,
+            *latest,
+            {"type": "message", "role": "assistant", "content": "same assistant"},
+            {"type": "message", "role": "assistant", "content": "same assistant"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "same tool output"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "same tool output"},
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "image prompt"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+                ],
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "image prompt"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+                ],
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "same text blocks"}],
+                "marker": "old block",
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "same text blocks"}],
+                "marker": "latest block",
+            },
+            {"type": "message", "role": "user", "content": "different text"},
+        ]
+    }
+
+    sanitized = _sanitize_chatgpt_passthrough_body(body)
+    items = sanitized["input"]
+
+    for role in ("system", "developer", "user"):
+        matches = [item for item in items if item.get("role") == role and item.get("content") == f"repeat {role}"]
+        assert len(matches) == 1
+        assert matches[0]["marker"] == "latest"
+    block_matches = [
+        item for item in items
+        if item.get("content") == [{"type": "input_text", "text": "same text blocks"}]
+    ]
+    assert len(block_matches) == 1
+    assert block_matches[0]["marker"] == "latest block"
+    assert sum(item.get("role") == "assistant" and item.get("content") == "same assistant" for item in items) == 2
+    assert sum(item.get("type") == "function_call_output" for item in items) == 2
+    assert sum(
+        item.get("role") == "user"
+        and isinstance(item.get("content"), list)
+        and any(part.get("type") == "input_image" for part in item["content"])
+        for item in items
+    ) == 2
+    assert sum(item.get("role") == "user" and item.get("content") == "different text" for item in items) == 1
+
+
+def test_chatgpt_reasoning_effort_preserves_explicit_value_and_overrides_only_default(monkeypatch):
+    monkeypatch.setenv("CODEX_SHIM_REASONING_EFFORT", "medium")
+    explicit = _sanitize_chatgpt_passthrough_body(
+        {"reasoning": {"effort": "low"}, "input": [{"role": "user", "content": "hi"}]}
+    )
+    defaulted = _sanitize_chatgpt_passthrough_body(
+        {"reasoning": {}, "input": [{"role": "user", "content": "hi"}]}
+    )
+    missing_reasoning = _sanitize_chatgpt_passthrough_body(
+        {"input": [{"role": "user", "content": "hi"}]}
+    )
+    monkeypatch.delenv("CODEX_SHIM_REASONING_EFFORT")
+    compact_default = _sanitize_chatgpt_passthrough_body(
+        {"input": [{"role": "user", "content": "hi"}]}
+    )
+
+    assert explicit["reasoning"]["effort"] == "low"
+    assert defaulted["reasoning"]["effort"] == "medium"
+    assert missing_reasoning["reasoning"]["effort"] == "medium"
+    assert "reasoning" not in compact_default
+
+
+def test_log_chatgpt_usage_emits_only_allowlisted_counts(capsys):
+    _log_chatgpt_usage(
+        "/v1/responses",
+        "gpt-5.6-sol",
+        True,
+        {
+            "input_tokens": 12,
+            "output_tokens": 7,
+            "total_tokens": 19,
+            "input_tokens_details": {
+                "cached_tokens": 4,
+                "cache_creation_input_tokens": 2,
+                "private_nested": "DO_NOT_LOG_NESTED",
+            },
+            "output_tokens_details": {"reasoning_tokens": 3},
+            "prompt": "DO_NOT_LOG_PROMPT",
+            "unknown_field": {"secret": "DO_NOT_LOG_UNKNOWN"},
+        },
+    )
+    _log_chatgpt_usage("/v1/responses/compact", "gpt-5.6-sol", False, None)
+
+    lines = capsys.readouterr().out.splitlines()
+    records = [json.loads(line) for line in lines]
+    allowed = {
+        "timestamp",
+        "model",
+        "endpoint",
+        "stream",
+        "usage_available",
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "cached_tokens",
+        "cache_creation_input_tokens",
+        "reasoning_tokens",
+    }
+    assert len(records) == 2
+    assert all(set(record) == allowed for record in records)
+    assert records[0]["usage_available"] is True
+    assert records[0]["input_tokens"] == 12
+    assert records[0]["cached_tokens"] == 4
+    assert records[0]["cache_creation_input_tokens"] == 2
+    assert records[0]["reasoning_tokens"] == 3
+    assert records[1]["usage_available"] is False
+    assert all(records[1][key] is None for key in allowed - {"timestamp", "model", "endpoint", "stream", "usage_available"})
+    assert "DO_NOT_LOG" not in "\n".join(lines)
 
 
 def test_claude_execution_guidance_counts_only_latest_user_turn_tools():
@@ -2898,7 +3198,9 @@ async def test_responses_compact_defaults_to_claude_gateway(monkeypatch, tmp_pat
     await upstream_client.close()
 
 
-async def test_responses_compact_chatgpt_passthrough_uses_compact_endpoint(monkeypatch, tmp_path, auth_present):
+async def test_responses_compact_chatgpt_passthrough_uses_compact_endpoint(
+    monkeypatch, tmp_path, auth_present, capsys
+):
     captured = {}
 
     class FakeUpstream:
@@ -2906,7 +3208,17 @@ async def test_responses_compact_chatgpt_passthrough_uses_compact_endpoint(monke
         content_type = "application/json"
 
         async def json(self, content_type=None):
-            return {"id": "resp_compact", "model": "gpt-5.6-sol", "output": [{"type": "message", "model": "gpt-5.6-sol"}]}
+            return {
+                "id": "resp_compact",
+                "model": "gpt-5.6-sol",
+                "output": [{"type": "message", "model": "gpt-5.6-sol"}],
+                "usage": {
+                    "input_tokens": 5,
+                    "output_tokens": 2,
+                    "total_tokens": 7,
+                    "prompt": "DO_NOT_LOG_COMPACT_PROMPT",
+                },
+            }
 
         def release(self):
             pass
@@ -2932,8 +3244,99 @@ async def test_responses_compact_chatgpt_passthrough_uses_compact_endpoint(monke
     assert captured["body"]["model"] == "gpt-5.6-sol"
     assert "stream" not in captured["body"]
     assert captured["headers"]["Accept"] == "application/json"
+    records = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("{") and '"endpoint"' in line
+    ]
+    assert len(records) == 1
+    assert records[0]["endpoint"] == "/v1/responses/compact"
+    assert records[0]["model"] == captured["body"]["model"]
+    assert records[0]["stream"] is False
+    assert records[0]["usage_available"] is True
+    assert records[0]["input_tokens"] == 5
+    assert "DO_NOT_LOG_COMPACT_PROMPT" not in capsys.readouterr().out
 
     await shim_client.close()
+
+
+async def test_chatgpt_responses_passthrough_effort_and_terminal_usage_logging(
+    monkeypatch, tmp_path, auth_present, capsys
+):
+    captured_bodies = []
+
+    class FakeContent:
+        async def iter_chunked(self, size):
+            payload = {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_usage_test",
+                    "model": "gpt-5.6-sol",
+                    "status": "completed",
+                    "output": [],
+                    "usage": {
+                        "input_tokens": 8,
+                        "output_tokens": 3,
+                        "total_tokens": 11,
+                        "prompt": "DO_NOT_LOG_SSE_PROMPT",
+                        "unknown_nested": {"secret": "DO_NOT_LOG_SSE_UNKNOWN"},
+                    },
+                },
+            }
+            yield f"data: {json.dumps(payload)}\n\n".encode()
+
+    class FakeUpstream:
+        status = 200
+        content_type = "text/event-stream"
+
+        def __init__(self):
+            self.content = FakeContent()
+
+        def release(self):
+            pass
+
+    async def fake_post(self, url, json=None, headers=None):
+        captured_bodies.append(dict(json))
+        return FakeUpstream()
+
+    monkeypatch.setattr("codex_shim.server.ClientSession.post", fake_post)
+    monkeypatch.setenv("CODEX_SHIM_REASONING_EFFORT", "medium")
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"customModels": []}))
+    shim_client = TestClient(TestServer(ShimServer(settings).app()))
+    await shim_client.start_server()
+
+    try:
+        for reasoning in ({"effort": "low"}, None):
+            body = {
+                "model": "openai-gpt-5-5-codex-max",
+                "input": "safe request text",
+                "first_platform": "ChatGPT",
+            }
+            if reasoning is not None:
+                body["reasoning"] = reasoning
+            response = await shim_client.post("/v1/responses", json=body)
+            assert response.status == 200
+            await response.read()
+
+        assert captured_bodies[0]["reasoning"]["effort"] == "low"
+        assert captured_bodies[1]["reasoning"]["effort"] == "medium"
+        output = capsys.readouterr().out
+        records = [
+            json.loads(line)
+            for line in output.splitlines()
+            if line.startswith("{") and '"endpoint"' in line
+        ]
+        assert len(records) == 2
+        assert all(record["endpoint"] == "/v1/responses" for record in records)
+        assert all(record["model"] == captured_bodies[0]["model"] for record in records)
+        assert all(record["stream"] is True for record in records)
+        assert all(record["usage_available"] is True for record in records)
+        assert all(record["input_tokens"] == 8 for record in records)
+        assert "DO_NOT_LOG_SSE_PROMPT" not in output
+        assert "DO_NOT_LOG_SSE_UNKNOWN" not in output
+    finally:
+        await shim_client.close()
 
 
 async def test_health_and_models_include_chatgpt_passthrough_when_auth_present(tmp_path, auth_present, monkeypatch):
