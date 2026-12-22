@@ -697,8 +697,8 @@ class ShimServer(DeepSeekMonitor):
        self._session_costs: dict[str, dict[str, Any]] = {}
 
     def _request_platform(self, request, body):
-        # Replayed prefixes are fallback evidence only: a newer choice may have
-        # been sent as first_platform, or removed from a compacted transcript.
+        # An explicit prompt prefix takes precedence over first_platform, which
+        # may be inherited from the parent model; use first_platform when absent.
         session = self._extract_session_id(request, body)
         body, prefix = _check_and_strip_platform_prefix(
             body, latest_only=session in self._session_platforms)
@@ -706,7 +706,7 @@ class ShimServer(DeepSeekMonitor):
         header = _prime_loopback_platform(request)  # Always validate loopback identity.
         if session in self._session_platforms and not request.headers.get('x-codex-shim-platform'):
             header = None  # The Prime bearer is a default, not a model switch.
-        return body, requested or prefix or header or None
+        return body, prefix or requested or header or None
 
     async def _select_ready_platform(self, request, explicit_platform, body):
         # Check a new selection before committing it, and sticky follow-ups before sending.

@@ -12,6 +12,7 @@ def _settings_path(tmp_path):
         ("workbuddy-cheap", "gpt-6-luna"),
         ("workbuddy-glm-flash", "glm-5.3-flash"),
         ("workbuddy-deepseek-flash", "deepseek-v4.1-flash"),
+        ("workbuddy-hy4-flash", "hy4flash-free"),
         ("workbuddy-sol", "gpt-6.1-sol"),
     ]
     settings = tmp_path / "settings.json"
@@ -59,6 +60,11 @@ def _response_json():
             "[workbuddy-deepseek-flash] hello",
             "hello",
             "workbuddy-deepseek-flash",
+        ),
+        (
+            "[workbuddy-hy4-flash] hello",
+            "hello",
+            "workbuddy-hy4-flash",
         ),
         (
             "[WORKBUDDY-GLM-FLASH] hello",
@@ -123,20 +129,21 @@ async def test_responses_routes_workbuddy_prefix_to_configured_model(
             "/v1/responses",
             json={
                 "model": "us-anthropic-claude-opus-5",
-                "input": "[workbuddy-deepseek-flash] 你继续研发",
+                "first_platform": "workbuddy-cheap",
+                "input": "[workbuddy-hy4-flash] hello",
                 "stream": False,
             },
         )
         assert response.status == 200, await response.text()
 
-    assert captured["route"].slug == "workbuddy-deepseek-flash"
-    assert captured["route"].model == "deepseek-v4.1-flash"
+    assert captured["route"].slug == "workbuddy-hy4-flash"
+    assert captured["route"].model == "hy4flash-free"
     assert captured["as_responses"] is True
-    assert captured["body"]["model"] == "deepseek-v4.1-flash"
+    assert captured["body"]["model"] == "hy4flash-free"
     assert captured["body"]["messages"] == [
-        {"role": "user", "content": "你继续研发"}
+        {"role": "user", "content": "hello"}
     ]
-    assert "[workbuddy-deepseek-flash]" not in json.dumps(
+    assert "[workbuddy-hy4-flash]" not in json.dumps(
         captured["body"], ensure_ascii=False
     )
 
