@@ -43,3 +43,4 @@ vendor/deepseek-web-api/**
 !vendor/deepseek-web-api/dist/api/responses.js
 !vendor/deepseek-web-api/dist/api/codeproxyResponses.js
 data/
+.codegraph/
