@@ -20,6 +20,21 @@ def test_exact_model_and_strip(model):
     assert srv._strip_leading_source_tags(f'[{model}] hello') == 'hello'
 
 
+def test_strip_stacked_hy4flash_source_tags():
+    text = '[hy4flash-free] [hy4flash-full] [hy4flash-free] hello'
+    assert srv._strip_leading_source_tags(text) == 'hello'
+
+
+def test_strip_stacked_workbuddy_source_tags():
+    text = '[workbuddy-cheap] [workbuddy-hy4-flash] hello'
+    assert srv._strip_leading_source_tags(text) == 'hello'
+
+
+def test_strip_stacked_hy4flash_source_tags_from_chat_completion_content():
+    text = '[hy4flash-free] [hy4flash-full] [hy4flash-free] hello'
+    assert srv._strip_leading_source_tags(text.strip()) == 'hello'
+
+
 @pytest.mark.parametrize('prefix', ['gpt-', 'gpt-bad/name', 'gpt-foo bar'])
 def test_invalid_prefix_not_routed(prefix):
     _, platform = srv._check_and_strip_platform_prefix({'input': f'[{prefix}] hello'})
@@ -267,3 +282,23 @@ def test_astra_implicit_developer_history(content):
     assert result[106] == {'role': 'developer', 'content': content or [], 'id': 'msg_invalid-id'}
     assert 'content' not in result[107]
     assert len(result) == 125
+
+
+
+
+def test_recover_missing_input_content():
+    items = [{'type': 'message', 'role': 'user', 'content': 'hello'},
+             {'type': 'compaction', 'encrypted_content': 'opaque'},
+             {'type': 'message', 'role': 'assistant'}]
+    body = {'model': 'gpt-6.3-astra', 'input': items}
+    err = json.dumps({'error': {'message': 'ChatGPT HTTP 400: missing input[2].content'}})
+    repaired = srv._recover_missing_input_content(body, err)
+    assert repaired['input'][2]['content'] == []
+    assert repaired['input'][0] == items[0]
+    assert srv._recover_missing_input_content(repaired, err) is None
+
+
+def test_strip_hy4_stop_tags():
+    sample = '[hy4flash-free] `[hy4停止] [hy4停止] hello`'
+    assert srv._strip_leading_source_tags(sample) == 'hello`'
+    assert srv._strip_leading_source_tags('[hy4停止] [hy4停止] hello') == 'hello'

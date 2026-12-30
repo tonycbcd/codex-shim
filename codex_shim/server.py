@@ -59,6 +59,7 @@ from .settings import (
     byok_model_has_credentials,
     chatgpt_upstream_model,
     is_chatgpt_passthrough_slug,
+    slugify,
     usable_byok_models,
 )
 from .translate import (
@@ -751,9 +752,14 @@ class ShimServer(DeepSeekMonitor):
                 raise web.HTTPServiceUnavailable(text="DeepSeek local Responses adapter not ready")
         if explicit_platform:
             if explicit_platform.startswith("workbuddy-"):
-                if self.settings.by_slug_or_model(explicit_platform) is None:
+                if self._workbuddy_model(explicit_platform) is None:
                     raise web.HTTPNotFound(
                         text=f"Unknown model slug/model: {explicit_platform}"
+                    )
+            elif explicit_platform.startswith("local-"):
+                if self.settings.by_slug_or_model(slugify(explicit_platform)) is None:
+                    raise web.HTTPNotFound(
+                        text=f"Unknown local model: {explicit_platform}"
                     )
             return self._resolve_session_platform(request, explicit_platform, body)
         return platform
@@ -869,6 +875,8 @@ class ShimServer(DeepSeekMonitor):
             normalized["model"] = model_id
         elif platform.startswith("workbuddy-"):
             normalized["model"] = platform
+        elif platform.startswith("local-"):
+            normalized["model"] = slugify(platform)
         return normalized
 
     @staticmethod
@@ -1883,7 +1891,7 @@ class ShimServer(DeepSeekMonitor):
                 return await self._gemini_passthrough(request, body, platform)
             elif platform in {"claud", "claude", "kiro", *CLAUDE_PREFIX_MODELS}:
                 pass
-            elif platform.startswith("workbuddy-"):
+            elif platform.startswith(("workbuddy-", "local-")):
                 pass
             else:
                 print(
@@ -1932,6 +1940,33 @@ class ShimServer(DeepSeekMonitor):
             route = self._route(body)
             if route.is_openai_chat:
                 forwarded = responses_to_chat(body, route.model)
+                if route.slug.startswith("workbuddy-"):
+                    repair_stats = _repair_claude_tool_rounds(forwarded)
+                    if (
+                        repair_stats["dropped_calls"]
+                        or repair_stats["dropped_results"]
+                        or repair_stats["moved_results"]
+                    ):
+                        print(
+                            "[shim] WorkBuddy tool rounds repaired: "
+                            f"{repair_stats}",
+                            flush=True,
+                        )
+                    repeated_tool, repeat_count = (
+                        _claude_current_turn_repeated_tool_call(body)
+                    )
+                    if repeat_count >= CLAUDE_REPEAT_TOOL_CALL_THRESHOLD:
+                        forwarded["tools"] = []
+                        forwarded["messages"].insert(
+                            0,
+                            {
+                                "role": "system",
+                                "content": CLAUDE_REPEAT_TOOL_RULES.format(
+                                    tool_name=repeated_tool,
+                                    repeat_count=repeat_count,
+                                ),
+                            },
+                        )
                 return await self._post_openai_chat(request, route, forwarded, as_responses=True)
             if route.is_anthropic:
                 forwarded = responses_to_anthropic(body, route.model, route.max_output_tokens)
@@ -2497,6 +2532,12 @@ class ShimServer(DeepSeekMonitor):
                             history_retries += 1
                             forwarded = repaired
                             print(f'[shim] Retrying same model after reasoning rejection ({history_retries}/2)', flush=True)
+                            continue
+                        repaired = _recover_missing_input_content(forwarded, err_text)
+                        if repaired is not None:
+                            history_retries += 1
+                            forwarded = repaired
+                            print(f'[shim] Retrying same model after missing input content ({history_retries}/2)', flush=True)
                             continue
                     if upstream.status == 400 and upstream_model is not None:
                         # Report only a validated field path, never upstream text or history.
@@ -3550,7 +3591,7 @@ class ShimServer(DeepSeekMonitor):
                             evt = _json.loads(raw)
                             # Inject source tag on first output_text_delta
                             if not tag_injected and evt.get("type") == "response.output_text.delta":
-                                delta = evt.get("delta", "")
+                                delta = _strip_leading_source_tags(evt.get("delta", ""))
                                 evt["delta"] = f"{source_tag} {delta}"
                                 tag_injected = True
                             # Also inject on response.completed output text
@@ -3560,7 +3601,7 @@ class ShimServer(DeepSeekMonitor):
                                         if item.get("type") == "message":
                                             for block in item.get("content", []):
                                                 if block.get("type") == "output_text":
-                                                    txt = block.get("text", "")
+                                                    txt = _strip_leading_source_tags(block.get("text", ""))
                                                     if not txt.startswith(source_tag):
                                                         block["text"] = f"{source_tag} {txt}"
                                 except Exception:
@@ -4181,6 +4222,7 @@ class ShimServer(DeepSeekMonitor):
                 for choice in data.get("choices", []):
                     msg = choice.get("message", {})
                     content = (msg.get("content") or "").strip()
+                    content = _strip_leading_source_tags(content)
                     tool_calls = msg.get("tool_calls") or []
                     # Emit text message if present
                     if content:
@@ -5487,6 +5529,12 @@ class ShimServer(DeepSeekMonitor):
                             forwarded = repaired
                             print(f'[shim] Retrying same model after reasoning rejection ({history_retries}/2)', flush=True)
                             continue
+                        repaired = _recover_missing_input_content(forwarded, err_text)
+                        if repaired is not None:
+                            history_retries += 1
+                            forwarded = repaired
+                            print(f'[shim] Retrying same model after missing input content ({history_retries}/2)', flush=True)
+                            continue
                     # Check for "at capacity" error and add limited fallback models (up to gpt-5.3-codex)
                     if "at capacity" in err_text.lower() and not capacity_fallbacks_added and upstream_model is None:
                         capacity_fallbacks_added = True
@@ -5711,9 +5759,50 @@ class ShimServer(DeepSeekMonitor):
 
         return classify
 
+    def _workbuddy_model(self, requested: str) -> ShimModel | None:
+        route = self.settings.by_slug_or_model(requested)
+        if route is not None or not requested.startswith("workbuddy-"):
+            return route
+
+        model_id = requested.removeprefix("workbuddy-")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", model_id, re.IGNORECASE):
+            return None
+
+        profiles = [
+            model
+            for model in self.settings.load()
+            if model.slug.startswith("workbuddy-")
+            and model.is_openai_chat
+            and byok_model_has_credentials(model)
+        ]
+        connections = {
+            (model.provider, model.base_url, model.api_key, tuple(sorted(model.extra_headers.items())))
+            for model in profiles
+        }
+        if not profiles or len(connections) != 1:
+            return None
+
+        profile = profiles[0]
+        raw = dict(profile.raw)
+        raw.update({"slug": requested, "model": model_id, "display_name": model_id})
+        return ShimModel(
+            slug=requested,
+            model=model_id,
+            display_name=model_id,
+            provider=profile.provider,
+            base_url=profile.base_url,
+            api_key=profile.api_key,
+            index=profile.index,
+            max_context_limit=profile.max_context_limit,
+            max_output_tokens=profile.max_output_tokens,
+            no_image_support=profile.no_image_support,
+            extra_headers=profile.extra_headers,
+            raw=raw,
+        )
+
     def _route(self, body: dict[str, Any]) -> ShimModel:
         requested = str(body.get("model") or "")
-        route = self.settings.by_slug_or_model(requested)
+        route = self._workbuddy_model(requested)
         if route is None:
             raise web.HTTPNotFound(text=f"Unknown model slug/model: {requested}")
         if not byok_model_has_credentials(route):
@@ -5809,7 +5898,7 @@ class ShimServer(DeepSeekMonitor):
             if route.slug == 'gemini':
                 self._gemini_calls.capture(route.model, payload)
                 tool_types.update(dict.fromkeys(request.get(_GEMINI_CUSTOM, {}), 'custom'))
-            payload = chat_completion_to_response(payload, route.slug, tool_types)
+            payload = chat_completion_to_response(payload, route.model, tool_types)
             if route.slug == 'gemini':
                 for item in payload.get('output', []):
                     if item.get('type') == 'custom_tool_call' and 'arguments' in item:
@@ -6285,7 +6374,11 @@ class ShimServer(DeepSeekMonitor):
             state = ResponsesStreamState(
                 route.slug,
                 tool_types,
-                source_tag=_claude_source_tag(route.model),
+                source_tag=(
+                    None
+                    if route.slug.startswith(("workbuddy-", "local-"))
+                    else _claude_source_tag(route.model)
+                ),
                 usage_finalizer=lambda usage, charge_key: self._attach_usage_cost(
                     request,
                     usage,
@@ -6562,12 +6655,13 @@ def _check_and_strip_platform_prefix(body: dict[str, Any], *, latest_only=False)
     - "kimi-k2.7" for [kimi-k2.7] or [kimi-2.7]
     - "kimi-k3" for [kimi-k3] or [kimi-3]
     - "workbuddy-<slug>" for [workbuddy-<slug>] (must match a configured model slug)
+    - "local-<model>" for [local-<model>] (must match a configured local model)
     - "gemini" for [gemini]
     - None if no prefix found
     """
     import re
     prefix_pattern = re.compile(
-        r'\A[ \t]*\[(gpt-[a-z0-9][a-z0-9._-]*|workbuddy-[a-z0-9][a-z0-9._-]*|deepseek-flash|deepseek-v4\.1-flash|deepseek-pro|deepseek|chatgpt-web|chatgpt-6|chatgpt-5\.6|chatgpt-5\.5|chatgpt-5\.4|chatgpt|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi|grok-4\.6|grok-build|grok|gemini)\][ \t]*',
+        r'\A[ \t]*\[(gpt-[a-z0-9][a-z0-9._-]*|workbuddy-[a-z0-9][a-z0-9._-]*|local-[a-z0-9][a-z0-9._:-]*|deepseek-flash|deepseek-v4\.1-flash|deepseek-pro|deepseek|chatgpt-web|chatgpt-6|chatgpt-5\.6|chatgpt-5\.5|chatgpt-5\.4|chatgpt|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi|grok-4\.6|grok-build|grok|gemini)\][ \t]*',
         re.IGNORECASE,
     )
     # Codex's editor integration wraps the real prompt in an IDE context
@@ -6706,15 +6800,217 @@ def _strip_leading_source_tags(text: str) -> str:
     if not isinstance(text, str) or not text:
         return text
     prefix_pattern = re.compile(
-        r'^\s*\[(gpt-[a-z0-9][a-z0-9._-]*|deepseek-flash|deepseek-v4\.1-flash|deepseek-pro|deepseek|chatgpt(?:-[^\]]+)?|chatgpt [^\]]+|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claude [^\]]+|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi)\]\s*',
+        r'^\s*\[(gpt-[a-z0-9][a-z0-9._-]*|workbuddy-[a-z0-9][a-z0-9._-]*|local-[a-z0-9][a-z0-9._:-]*|qwen[^\]]*|hy4[^\]]*|deepseek-flash|deepseek-v4\.1-flash|deepseek-pro|deepseek|chatgpt(?:-[^\]]+)?|chatgpt [^\]]+|claude-opus-5|claude-opus-4\.8|claude-opus-4\.7|claude-opus-4\.6|claude-4\.5|claude|claude [^\]]+|claud|kiro|kimi-k2\.7|kimi-2\.7|kimi-k3|kimi-3|kimi)\]\s*',
         re.IGNORECASE,
     )
     current = text
     while True:
         match = prefix_pattern.match(current)
         if not match:
+            break
+        current = current[match.end():]
+    wrapped = re.compile(r'^\s*[`\s]*\[hy4[^\]]*\]\s*', re.IGNORECASE)
+    while True:
+        match = wrapped.match(current)
+        if not match:
             return current.lstrip()
         current = current[match.end():]
+
+
+def _strip_workbuddy_stream_prefix(text: str) -> tuple[bool, str]:
+    current = text.lstrip()
+    if not current:
+        return False, ""
+    while True:
+        stripped = _strip_leading_source_tags(current)
+        if stripped != current:
+            current = stripped
+            if not current:
+                return False, ""
+            continue
+        if current.startswith("[") and "]" not in current and len(current) < 128:
+            return False, ""
+        return True, current
+
+
+_WORKBUDDY_PSEUDO_TOOL_OPEN_RE = re.compile(
+    r"<(?P<tag>tool_calls?):(?P<id>[A-Za-z0-9_.-]+)>"
+)
+_WORKBUDDY_DSML_MARKER = r"<｜{0,2}DSML｜{0,2}"
+_WORKBUDDY_DSML_CLOSE_PREFIX = r"</｜{0,2}DSML｜{0,2}"
+_WORKBUDDY_DSML_OPEN_RE = re.compile(
+    rf"{_WORKBUDDY_DSML_MARKER}\s*(?P<tag>calls|invoke)\b(?P<attrs>[^>]*)>"
+)
+_WORKBUDDY_DSML_INVOKE_OPEN_RE = re.compile(
+    rf"{_WORKBUDDY_DSML_MARKER}\s*invoke\b(?P<attrs>[^>]*)>"
+)
+_WORKBUDDY_DSML_INVOKE_CLOSE_RE = re.compile(
+    rf"{_WORKBUDDY_DSML_CLOSE_PREFIX}\s*invoke\s*>"
+)
+_WORKBUDDY_DSML_PARAMETER_RE = re.compile(
+    rf"{_WORKBUDDY_DSML_MARKER}\s*parameter\b(?P<attrs>[^>]*)>"
+    rf"(?P<value>.*?)"
+    rf"{_WORKBUDDY_DSML_CLOSE_PREFIX}\s*parameter\s*>",
+    re.S,
+)
+_WORKBUDDY_PSEUDO_TOOL_PREFIXES = (
+    "<tool_calls:",
+    "<tool_call:",
+)
+_WORKBUDDY_DSML_PARTIAL_RE = re.compile(
+    r"^｜{0,2}D?S?M?L?｜{0,2}(?:\s[^>]*)?$"
+)
+_WORKBUDDY_DSML_MARKER_COMPLETE_RE = re.compile(
+    r"^｜{0,2}DSML｜{0,2}(?:\s|$)"
+)
+_WORKBUDDY_PSEUDO_TOOL_ERROR = (
+    "上游模型返回了不完整或无法解析的工具调用，任务尚未完成；请发送“继续”重试。"
+)
+
+
+def _workbuddy_pseudo_partial_marker(text: str) -> tuple[int, bool]:
+    start = text.rfind("<")
+    if start < 0:
+        return 0, False
+    tail = text[start:]
+    for prefix in _WORKBUDDY_PSEUDO_TOOL_PREFIXES:
+        if tail.startswith(prefix) and ">" not in tail:
+            return len(tail), True
+    for prefix in _WORKBUDDY_PSEUDO_TOOL_PREFIXES:
+        if prefix.startswith(tail):
+            return len(tail), False
+    body = tail[1:]
+    if ">" not in body and _WORKBUDDY_DSML_PARTIAL_RE.match(body):
+        return len(tail), bool(_WORKBUDDY_DSML_MARKER_COMPLETE_RE.match(body))
+    return 0, False
+
+
+def _parse_workbuddy_pseudo_tool_call(body: str) -> dict[str, Any] | None:
+    name_match = re.match(r"\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*", body)
+    if not name_match:
+        return None
+    name = name_match.group(1)
+    rest = body[name_match.end() :]
+    arg_re = re.compile(
+        r"<arg_key:(?P<kid>[A-Za-z0-9_.-]+)>(?P<key>.*?)</arg_key:(?P=kid)>\s*"
+        r"<arg_value:(?P<vid>[A-Za-z0-9_.-]+)>(?P<value>.*?)</arg_value:(?P=vid)>",
+        re.S,
+    )
+    arguments: dict[str, str] = {}
+    position = 0
+    for match in arg_re.finditer(rest):
+        if rest[position : match.start()].strip():
+            return None
+        key = match.group("key").strip()
+        if not key:
+            return None
+        arguments[key] = match.group("value")
+        position = match.end()
+    if rest[position:].strip():
+        return None
+    return {"name": name, "arguments": arguments}
+
+
+def _parse_workbuddy_pseudo_tool_block(
+    tag: str, body: str
+) -> list[dict[str, Any]] | None:
+    if tag == "tool_call":
+        call = _parse_workbuddy_pseudo_tool_call(body)
+        return [call] if call is not None else None
+    call_re = re.compile(
+        r"<tool_call:(?P<cid>[A-Za-z0-9_.-]+)>(?P<body>.*?)</tool_call:(?P=cid)>",
+        re.S,
+    )
+    calls: list[dict[str, Any]] = []
+    position = 0
+    for match in call_re.finditer(body):
+        if body[position : match.start()].strip():
+            return None
+        call = _parse_workbuddy_pseudo_tool_call(match.group("body"))
+        if call is None:
+            return None
+        calls.append(call)
+        position = match.end()
+    if not calls or body[position:].strip():
+        return None
+    return calls
+
+
+def _workbuddy_attr(attrs: str, name: str) -> str | None:
+    match = re.search(
+        rf"""\b{re.escape(name)}\s*=\s*(?:"([^"]*)"|'([^']*)')""", attrs
+    )
+    if match is None:
+        return None
+    return match.group(1) if match.group(1) is not None else match.group(2)
+
+
+def _parse_workbuddy_dsml_parameters(body: str) -> dict[str, Any] | None:
+    arguments: dict[str, Any] = {}
+    position = 0
+    for match in _WORKBUDDY_DSML_PARAMETER_RE.finditer(body):
+        if body[position : match.start()].strip():
+            return None
+        attrs = match.group("attrs")
+        name = _workbuddy_attr(attrs, "name")
+        if not name:
+            return None
+        raw = html.unescape(match.group("value")).strip()
+        force_string = bool(
+            re.search(r"""\bstring\s*=\s*["']true["']""", attrs, re.I)
+        )
+        if force_string:
+            value: Any = raw
+        else:
+            try:
+                value = json.loads(raw)
+            except ValueError:
+                value = raw
+        arguments[name] = value
+        position = match.end()
+    if body[position:].strip():
+        return None
+    return arguments
+
+
+def _parse_workbuddy_dsml_invoke(
+    attrs: str, body: str
+) -> dict[str, Any] | None:
+    name = (_workbuddy_attr(attrs, "name") or "").strip()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", name):
+        return None
+    arguments = _parse_workbuddy_dsml_parameters(body)
+    if arguments is None:
+        return None
+    return {"name": name, "arguments": arguments}
+
+
+def _parse_workbuddy_dsml_block(
+    tag: str, attrs: str, body: str
+) -> list[dict[str, Any]] | None:
+    if tag == "invoke":
+        call = _parse_workbuddy_dsml_invoke(attrs, body)
+        return [call] if call is not None else None
+    if tag != "calls":
+        return None
+    calls: list[dict[str, Any]] = []
+    position = 0
+    for match in _WORKBUDDY_DSML_INVOKE_OPEN_RE.finditer(body):
+        if body[position : match.start()].strip():
+            return None
+        close = _WORKBUDDY_DSML_INVOKE_CLOSE_RE.search(body, match.end())
+        if close is None:
+            return None
+        call = _parse_workbuddy_dsml_invoke(
+            match.group("attrs"), body[match.end() : close.start()]
+        )
+        if call is None:
+            return None
+        calls.append(call)
+        position = close.end()
+    if not calls or body[position:].strip():
+        return None
+    return calls
 
 
 def _chatgpt_platform_upstream_model(platform: str | None) -> str | None:
@@ -8011,6 +8307,30 @@ def _recover_encrypted_history(body, error_text, *, repeated=False):
     return None
 
 
+def _recover_missing_input_content(body, error_text):
+    """Repair a compacted item whose ``content`` field was dropped."""
+    try:
+        payload = json.loads(error_text)
+    except ValueError:
+        return None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    message = str(error.get("message", "")) if isinstance(error, dict) else ""
+    match = re.search(r"input\[(\d+)\]\.content", message, re.I)
+    items = body.get("input")
+    if not match or not isinstance(items, list):
+        return None
+    index = int(match.group(1))
+    if index >= len(items) or not isinstance(items[index], dict):
+        return None
+    item = dict(items[index])
+    if item.get("content") is not None and not isinstance(item.get("content"), str):
+        return None
+    item["content"] = []
+    repaired = list(items)
+    repaired[index] = item
+    return dict(body, input=repaired)
+
+
 def _has_shim_encrypted_content(value: dict[str, Any]) -> bool:
     encrypted_content = value.get("encrypted_content")
     return isinstance(encrypted_content, str) and encrypted_content.startswith(SHIM_ENCRYPTED_CONTENT_PREFIX)
@@ -8457,6 +8777,9 @@ class ResponsesStreamState:
         self._usage_finalized = False
         self.source_tag = source_tag
         self._source_tag_injected = False
+        self._pending_source_text = ""
+        self._workbuddy_pseudo_calls: list[dict[str, Any]] = []
+        self._workbuddy_parse_error = ""
         self.block_tool_calls = block_tool_calls
         self.blocked_tool_name = blocked_tool_name
         self._blocked_tool_notice_emitted = False
@@ -8479,6 +8802,27 @@ class ResponsesStreamState:
                 if isinstance(finalized, dict):
                     self.usage = finalized
             self._usage_finalized = True
+        if self.model.startswith(("workbuddy-", "local-")):
+            await self._drain_workbuddy_text(response, final=True)
+            self._source_tag_injected = True
+        if self._workbuddy_parse_error:
+            failed = self._response("failed", final=True)
+            failed["error"] = {
+                "code": "invalid_pseudo_tool_call",
+                "message": self._workbuddy_parse_error,
+            }
+            await _write_sse(response, {"type": "response.failed", "response": failed})
+            return
+        if (
+            self.model.startswith("workbuddy-")
+            and not self.message_text.strip()
+            and not self.tool_calls
+            and not self._workbuddy_pseudo_calls
+        ):
+            await self._text_delta(
+                response,
+                "上游模型本轮返回了空响应或仅模型标签，任务尚未完成；请发送“继续”重试。",
+            )
         summary = self._format_cost_summary_text()
         if not self.message_opened and (self.source_tag or summary):
             await self._open_message(response)
@@ -8523,6 +8867,26 @@ class ResponsesStreamState:
                 )
         if self.message_opened and not self.message_closed:
             await self._close_message(response)
+        if self._workbuddy_pseudo_calls:
+            first_index = max(self.tool_calls, default=-1) + 1
+            call_prefix = f"call_workbuddy_{uuid.uuid4().hex[:12]}"
+            for offset, call in enumerate(self._workbuddy_pseudo_calls):
+                index = first_index + offset
+                await self._chat_tool_delta(
+                    response,
+                    {
+                        "index": index,
+                        "id": f"{call_prefix}_{index}",
+                        "function": {
+                            "name": call["name"],
+                            "arguments": json.dumps(
+                                call["arguments"],
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            ),
+                        },
+                    },
+                )
         for state in sorted(self.tool_calls.values(), key=lambda s: s["output_index"]):
             if not state.get("closed"):
                 await self._close_tool(response, state)
@@ -8770,13 +9134,9 @@ class ResponsesStreamState:
             },
         )
 
-    async def _text_delta(self, response: web.StreamResponse, text: str) -> None:
+    async def _emit_message_text(self, response: web.StreamResponse, text: str) -> None:
         if not text:
             return
-        if self.source_tag and not self._source_tag_injected:
-            stripped = _strip_leading_source_tags(text)
-            text = f"{self.source_tag} {stripped}" if stripped else self.source_tag
-            self._source_tag_injected = True
         if not self.message_opened:
             await self._open_message(response)
         self.message_text += text
@@ -8790,6 +9150,138 @@ class ResponsesStreamState:
                 "delta": text,
             },
         )
+
+    def _normalize_pseudo_tool_call(self, call: dict[str, Any]) -> dict[str, Any]:
+        if (
+            call["name"] == "functions.exec"
+            and "functions.exec" not in self.tool_types
+            and "exec_command" in self.tool_types
+            and isinstance(call["arguments"], dict)
+            and "command" in call["arguments"]
+            and "cmd" not in call["arguments"]
+        ):
+            arguments = dict(call["arguments"])
+            arguments["cmd"] = arguments.pop("command")
+            return {**call, "name": "exec_command", "arguments": arguments}
+        return call
+
+    async def _drain_workbuddy_text(
+        self, response: web.StreamResponse, *, final: bool = False
+    ) -> None:
+        if not self._source_tag_injected:
+            if final:
+                self._pending_source_text = _strip_leading_source_tags(
+                    self._pending_source_text
+                )
+                self._source_tag_injected = True
+            else:
+                ready, stripped = _strip_workbuddy_stream_prefix(
+                    self._pending_source_text
+                )
+                if not ready:
+                    return
+                self._pending_source_text = stripped
+                self._source_tag_injected = True
+        while self._pending_source_text and not self._workbuddy_parse_error:
+            text = self._pending_source_text
+            xml_marker = _WORKBUDDY_PSEUDO_TOOL_OPEN_RE.search(text)
+            dsml_marker = _WORKBUDDY_DSML_OPEN_RE.search(text)
+            marker = xml_marker
+            if dsml_marker is not None and (
+                marker is None or dsml_marker.start() < marker.start()
+            ):
+                marker = dsml_marker
+            if marker is None:
+                hold, confirmed = _workbuddy_pseudo_partial_marker(text)
+                if final and confirmed:
+                    self._workbuddy_parse_error = _WORKBUDDY_PSEUDO_TOOL_ERROR
+                    self._pending_source_text = ""
+                    return
+                if hold:
+                    if final:
+                        await self._emit_message_text(response, text)
+                        self._pending_source_text = ""
+                        return
+                    cut = len(text) - hold
+                    if cut:
+                        await self._emit_message_text(response, text[:cut])
+                        self._pending_source_text = text[cut:]
+                    return
+                await self._emit_message_text(response, text)
+                self._pending_source_text = ""
+                return
+            if marker.start():
+                await self._emit_message_text(response, text[:marker.start()])
+            calls = None
+            if marker is dsml_marker:
+                close = re.search(
+                    rf"{_WORKBUDDY_DSML_CLOSE_PREFIX}\s*{re.escape(marker.group('tag'))}\s*>",
+                    text[marker.end() :],
+                )
+                if close is not None:
+                    close_end = marker.end() + close.end()
+                    calls = _parse_workbuddy_dsml_block(
+                        marker.group("tag"),
+                        marker.group("attrs"),
+                        text[marker.end() : marker.end() + close.start()],
+                    )
+                else:
+                    close_end = -1
+            else:
+                close_tag = f"</{marker.group('tag')}:{marker.group('id')}>"
+                close_at = text.find(close_tag, marker.end())
+                if close_at >= 0:
+                    close_end = close_at + len(close_tag)
+                    calls = _parse_workbuddy_pseudo_tool_block(
+                        marker.group("tag"), text[marker.end() : close_at]
+                    )
+                else:
+                    close_end = -1
+            if close_end < 0:
+                if final:
+                    self._workbuddy_parse_error = _WORKBUDDY_PSEUDO_TOOL_ERROR
+                    self._pending_source_text = ""
+                    return
+                self._pending_source_text = text[marker.start():]
+                return
+            if calls is None:
+                self._workbuddy_parse_error = _WORKBUDDY_PSEUDO_TOOL_ERROR
+                self._pending_source_text = ""
+                return
+            calls = [self._normalize_pseudo_tool_call(call) for call in calls]
+            self._workbuddy_pseudo_calls.extend(
+                self._normalize_pseudo_tool_call(call) for call in calls
+            )
+            self._pending_source_text = text[close_end:]
+
+    def _normalize_pseudo_tool_call(self, call: dict[str, Any]) -> dict[str, Any]:
+        args = call.get("arguments")
+        if (
+            call.get("name") == "functions.exec"
+            and "functions.exec" not in self.tool_types
+            and "exec_command" in self.tool_types
+            and isinstance(args, dict)
+            and set(args) == {"command"}
+        ):
+            return {
+                **call,
+                "name": "exec_command",
+                "arguments": {"cmd": args["command"]},
+            }
+        return call
+
+    async def _text_delta(self, response: web.StreamResponse, text: str) -> None:
+        if not text:
+            return
+        if self.model.startswith(("workbuddy-", "local-")):
+            self._pending_source_text += text
+            await self._drain_workbuddy_text(response)
+            return
+        if self.source_tag and not self._source_tag_injected:
+            stripped = _strip_leading_source_tags(text)
+            text = f"{self.source_tag} {stripped}" if stripped else self.source_tag
+            self._source_tag_injected = True
+        await self._emit_message_text(response, text)
 
     async def _open_tool(self, response: web.StreamResponse, *, key: Any, call_id: str, name: str) -> dict[str, Any]:
         # Close the assistant message before opening tool items, matching the
@@ -9409,9 +9901,32 @@ def _join_url(base_url: str, endpoint: str) -> str:
 
 def _openai_headers(route: ShimModel) -> dict[str, str]:
     headers = {"Content-Type": "application/json", **route.extra_headers}
+    realm = _workbuddy_realm(route)
+    if realm:
+        headers.setdefault("X-Realm", realm)
     if route.api_key:
         headers.setdefault("Authorization", f"Bearer {route.api_key}")
     return headers
+
+
+def _workbuddy_realm(route: ShimModel) -> str:
+    if not route.slug.startswith("workbuddy-"):
+        return ""
+    model = route.model.lower()
+    if model == "grok-4.7" or model.startswith(("gpt-", "gemini-")):
+        return "intl"
+    if model == "deepseek-v4-pro" or model in {
+        "glm-5.1",
+        "glm-5v-turbo",
+        "kimi-k3-1",
+        "kimi-k2.7",
+        "minimax-m3",
+        "hy3-x",
+        "hy4-preview-dev",
+        "hy4-preview-x",
+    }:
+        return "cn"
+    return ""
 
 
 def _anthropic_headers(route: ShimModel) -> dict[str, str]:

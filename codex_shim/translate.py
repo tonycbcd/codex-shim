@@ -479,6 +479,32 @@ def _responses_input_to_messages(value: Any) -> list[dict[str, Any]]:
         return [{"role": "user", "content": _responses_content_to_chat_content(value)}]
     messages: list[dict[str, Any]] = []
     pending_tool_calls: list[dict[str, Any]] = []
+    used_call_ids: set[str] = set()
+    pending_call_ids: dict[str, list[str]] = {}
+
+    def reserve_call_id(raw_call_id: Any) -> str:
+        base = _normalize_tool_call_id(raw_call_id)
+        call_id = base
+        suffix = 2
+        while call_id in used_call_ids:
+            call_id = f"{base}_{suffix}"
+            suffix += 1
+        used_call_ids.add(call_id)
+        pending_call_ids.setdefault(base, []).append(call_id)
+        return call_id
+
+    def consume_call_id(raw_call_id: Any) -> str:
+        base = _normalize_tool_call_id(raw_call_id)
+        queue = pending_call_ids.get(base)
+        if queue:
+            return queue.pop(0)
+        call_id = base
+        suffix = 2
+        while call_id in used_call_ids:
+            call_id = f"{base}_{suffix}"
+            suffix += 1
+        used_call_ids.add(call_id)
+        return call_id
 
     def flush_pending_assistant_tool_calls():
         if pending_tool_calls:
@@ -509,7 +535,7 @@ def _responses_input_to_messages(value: Any) -> list[dict[str, Any]]:
             # Coalesce consecutive function_call items into a single assistant
             # message with multiple tool_calls so chat-completions upstreams
             # accept the subsequent tool messages.
-            call_id = _normalize_tool_call_id(item.get("call_id") or item.get("id"))
+            call_id = reserve_call_id(item.get("call_id") or item.get("id"))
             pending_tool_calls.append(
                 {
                     "id": call_id,
@@ -523,7 +549,7 @@ def _responses_input_to_messages(value: Any) -> list[dict[str, Any]]:
         elif item_type == "function_call_output":
             flush_pending_assistant_tool_calls()
             output = item.get("output", "")
-            call_id = _normalize_tool_call_id(item.get("call_id"))
+            call_id = consume_call_id(item.get("call_id"))
             messages.append({"role": "tool", "tool_call_id": call_id, "content": _content_to_text(output)})
             if _has_visual_content(output):
                 messages.append({"role": "user", "content": _visual_feedback_chat_content(output, item.get("call_id"))})
