@@ -857,6 +857,7 @@ class ShimServer(DeepSeekMonitor):
     def _normalize_explicit_platform_model(
         body: dict[str, Any],
         platform: str | None,
+        settings: ModelSettings | None = None,
     ) -> dict[str, Any]:
         """Normalize provider-specific explicit platform choices.
 
@@ -877,6 +878,8 @@ class ShimServer(DeepSeekMonitor):
             normalized["model"] = platform
         elif platform.startswith("local-"):
             normalized["model"] = slugify(platform)
+        elif settings is not None and (route := settings.by_slug_or_model(platform)):
+            normalized["model"] = route.slug
         return normalized
 
     @staticmethod
@@ -1830,7 +1833,7 @@ class ShimServer(DeepSeekMonitor):
             return await self._chatgpt_web_turn(request, body, platform)
         if platform not in DEEPSEEK_ROUTES and not _is_gemini(platform):
             body = await self._maybe_apply_auto_router(body)
-        body = self._normalize_explicit_platform_model(body, platform)
+        body = self._normalize_explicit_platform_model(body, platform, self.settings)
         body = _compact_responses_tool_outputs(body)
         if platform:
             print(f"[shim] Platform prefix detected: [{platform}]", flush=True)
@@ -1873,7 +1876,14 @@ class ShimServer(DeepSeekMonitor):
                 return await self._grok_passthrough(request, body)
             elif platform == "grok-4.6":
                 return await self._xai_passthrough(request, body)
-            elif platform == "chatgpt" or str(platform).startswith(("chatgpt-", "gpt-")):
+            elif (
+                platform == "chatgpt"
+                or str(platform).startswith("chatgpt-")
+                or (
+                    str(platform).startswith("gpt-")
+                    and self._workbuddy_model(str(platform)) is None
+                )
+            ):
                 if chatgpt_passthrough_available():
                     model = _chatgpt_platform_upstream_model(platform) or CHATGPT_MODEL_SLUG
                     body = dict(body)
@@ -1891,7 +1901,10 @@ class ShimServer(DeepSeekMonitor):
                 return await self._gemini_passthrough(request, body, platform)
             elif platform in {"claud", "claude", "kiro", *CLAUDE_PREFIX_MODELS}:
                 pass
-            elif platform.startswith(("workbuddy-", "local-")):
+            elif (
+                platform.startswith(("workbuddy-", "local-"))
+                or self._workbuddy_model(str(platform)) is not None
+            ):
                 pass
             else:
                 print(
@@ -1900,6 +1913,7 @@ class ShimServer(DeepSeekMonitor):
                 )
 
         model = str(body.get("model") or "")
+        configured_model_route = self.settings.by_slug_or_model(model)
         explicit_claude_platform = platform in {"claud", "claude", "kiro", *CLAUDE_PREFIX_MODELS}
         if explicit_claude_platform:
             print("[shim] Routing request to default Claude gateway", flush=True)
@@ -1916,7 +1930,11 @@ class ShimServer(DeepSeekMonitor):
                 return claude_result
             raise web.HTTPBadGateway(text="Claude gateway on port 8901 is unavailable")
 
-        if is_chatgpt_passthrough_slug(model) and not explicit_claude_platform:
+        if (
+            is_chatgpt_passthrough_slug(model)
+            and configured_model_route is None
+            and not explicit_claude_platform
+        ):
             if chatgpt_passthrough_available():
                 body = dict(body)
                 body["model"] = model
@@ -1927,7 +1945,7 @@ class ShimServer(DeepSeekMonitor):
                 )
             print("[shim] ⚠️  ChatGPT slug requested but unavailable, falling back to Claude", flush=True)
 
-        if not is_chatgpt_passthrough_slug(model):
+        if configured_model_route is not None or not is_chatgpt_passthrough_slug(model):
             if is_cursor_passthrough_slug(model):
                 return await self._cursor_passthrough(
                     request,
@@ -1937,7 +1955,7 @@ class ShimServer(DeepSeekMonitor):
                 )
             if self._needs_image_gen(body) or self._needs_image_followup(body):
                 return await self._chatgpt_passthrough(request, body, response_model_override=model)
-            route = self._route(body)
+            route = configured_model_route or self._route(body)
             if route.is_openai_chat:
                 forwarded = responses_to_chat(body, route.model)
                 if route.slug.startswith("workbuddy-"):
@@ -2014,14 +2032,23 @@ class ShimServer(DeepSeekMonitor):
             response = await self._deepseek_passthrough(request, compact_body, "/v1/responses")
             return await _as_compact_response(response, platform)
         body = await self._maybe_apply_auto_router(body)
-        body = self._normalize_explicit_platform_model(body, platform)
-        if (platform == "chatgpt" or str(platform).startswith(("chatgpt-", "gpt-"))) and chatgpt_passthrough_available():
+        body = self._normalize_explicit_platform_model(body, platform, self.settings)
+        configured_platform_route = self._workbuddy_model(str(platform)) if platform else None
+        if (
+            platform == "chatgpt"
+            or str(platform).startswith("chatgpt-")
+            or (str(platform).startswith("gpt-") and configured_platform_route is None)
+        ) and chatgpt_passthrough_available():
             model = _chatgpt_platform_upstream_model(platform) or CHATGPT_MODEL_SLUG
             body = dict(body)
             body["model"] = model
             upstream = chatgpt_upstream_model(model)
             return await self._chatgpt_compact_passthrough(request, body, upstream_model=upstream)
-        if platform == "chatgpt" or str(platform).startswith(("chatgpt-", "gpt-")):
+        if (
+            platform == "chatgpt"
+            or str(platform).startswith("chatgpt-")
+            or (str(platform).startswith("gpt-") and configured_platform_route is None)
+        ):
             raise web.HTTPServiceUnavailable(
                 text=f"ChatGPT passthrough unavailable; explicit [{platform}] compact requests will not be rerouted"
             )
@@ -2069,7 +2096,8 @@ class ShimServer(DeepSeekMonitor):
                 compact_body,
                 response_model_override=_configured_claude_gateway_model(),
             )
-        if not is_chatgpt_passthrough_slug(model):
+        configured_model_route = self._workbuddy_model(model)
+        if configured_model_route is not None or not is_chatgpt_passthrough_slug(model):
             if is_cursor_passthrough_slug(model):
                 compact_body = dict(body)
                 compact_body["input"] = body.get("input") or []
@@ -2084,7 +2112,7 @@ class ShimServer(DeepSeekMonitor):
                     upstream_model=cursor_upstream_model(model),
                     force_non_stream=True,
                 )
-            route = self._route(body)
+            route = configured_model_route or self._route(body)
             compact_body = _compact_request_body(body, route.model)
             if route.is_openai_chat:
                 forwarded = responses_to_chat(compact_body, route.model)
@@ -7015,6 +7043,8 @@ def _parse_workbuddy_dsml_block(
 
 def _chatgpt_platform_upstream_model(platform: str | None) -> str | None:
     normalized = str(platform or "").strip().lower()
+    if normalized == "gpt-6.1-astra":
+        return "gpt-6-astra"
     if re.fullmatch(r"gpt-[a-z0-9][a-z0-9._-]*", normalized):
         return normalized
     if normalized == "chatgpt":

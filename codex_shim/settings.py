@@ -160,6 +160,8 @@ def resolve_chatgpt_passthrough_slug(slug: str, cache_path: Path | None = None) 
     compatibility fallback, but never collapse a known alias to the default
     model because that silently routes requests to the wrong model.
     """
+    if slug == "gpt-6.1-astra":
+        return "gpt-6-astra"
     if re.fullmatch(r"gpt-[a-z0-9][a-z0-9._-]*", slug):
         return slug
     available = chatgpt_passthrough_slugs(cache_path)

@@ -25,6 +25,11 @@ def test_strip_stacked_hy4flash_source_tags():
     assert srv._strip_leading_source_tags(text) == 'hello'
 
 
+def test_gpt_6_1_astra_alias_maps_to_catalog_model():
+    assert srv._chatgpt_platform_upstream_model('gpt-6.1-astra') == 'gpt-6-astra'
+    assert chatgpt_upstream_model('gpt-6.1-astra') == 'gpt-6-astra'
+
+
 def test_strip_stacked_workbuddy_source_tags():
     text = '[workbuddy-cheap] [workbuddy-hy4-flash] hello'
     assert srv._strip_leading_source_tags(text) == 'hello'
@@ -60,6 +65,80 @@ async def test_endpoint_routes_exact_model(monkeypatch, tmp_path, endpoint, mode
     assert captured['upstream_model'] == model
     assert captured['body']['model'] == model
     assert captured['body']['input'] == 'hello'
+
+
+async def test_configured_gpt_prefix_uses_configured_provider(monkeypatch, tmp_path):
+    captured = {}
+
+    async def post_openai_chat(self, request, route, body, **kwargs):
+        captured["route"] = route
+        captured["body"] = body
+        return web.json_response({"ok": True})
+
+    async def unexpected_passthrough(*args, **kwargs):
+        pytest.fail("configured gpt model must not use ChatGPT passthrough")
+
+    monkeypatch.setattr(srv, "chatgpt_passthrough_available", lambda: True)
+    monkeypatch.setattr(srv.ShimServer, "_post_openai_chat", post_openai_chat)
+    monkeypatch.setattr(srv.ShimServer, "_chatgpt_passthrough", unexpected_passthrough)
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({
+        "customModels": [{
+            "slug": "gpt-6-luna",
+            "model": "gpt-6-luna",
+            "provider": "generic-chat-completion-api",
+            "baseUrl": "http://example.invalid/v1",
+            "apiKey": "test-key",
+        }],
+    }))
+
+    async with TestClient(TestServer(srv.ShimServer(settings).app())) as client:
+        response = await client.post("/v1/responses", json={
+            "model": "us-anthropic-claude-opus-5",
+            "input": "[gpt-6-luna] hello",
+            "stream": True,
+        })
+        assert response.status == 200, await response.text()
+
+    assert captured["route"].provider == "generic-chat-completion-api"
+    assert captured["route"].model == "gpt-6-luna"
+    assert captured["body"]["model"] == "gpt-6-luna"
+
+
+async def test_configured_gpt_prefix_compact_uses_configured_provider(monkeypatch, tmp_path):
+    captured = {}
+
+    async def post_openai_chat(self, request, route, body, **kwargs):
+        captured["route"] = route
+        captured["body"] = body
+        return web.json_response({
+            "choices": [{"message": {"content": "summary"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        })
+
+    monkeypatch.setattr(srv, "chatgpt_passthrough_available", lambda: True)
+    monkeypatch.setattr(srv.ShimServer, "_post_openai_chat", post_openai_chat)
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({
+        "customModels": [{
+            "slug": "gpt-6-luna",
+            "model": "gpt-6-luna",
+            "provider": "generic-chat-completion-api",
+            "baseUrl": "http://example.invalid/v1",
+            "apiKey": "test-key",
+        }],
+    }))
+
+    async with TestClient(TestServer(srv.ShimServer(settings).app())) as client:
+        response = await client.post("/v1/responses/compact", json={
+            "model": "us-anthropic-claude-opus-5",
+            "input": "[gpt-6-luna] summarize",
+        })
+        assert response.status == 200, await response.text()
+
+    assert captured["route"].provider == "generic-chat-completion-api"
+    assert captured["route"].model == "gpt-6-luna"
+    assert captured["body"]["model"] == "gpt-6-luna"
 
 
 async def test_endpoint_routes_ide_wrapped_chatgpt_56_over_claude_model(
